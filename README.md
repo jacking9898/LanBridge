@@ -2,13 +2,17 @@
 
 在同一局域网内用浏览器互传文件和文字。主机支持 Windows x64 和搭载 Apple Silicon（M 系列）的 Mac。接收设备使用现代浏览器。运行时无需安装 .NET、Docker 或手机 App。程序没有公网配对服务、云存储、外部网页资源或遥测。
 
-从 [GitHub Releases](https://github.com/jacking9898/LanBridge/releases/latest) 下载对应主机的 ZIP 压缩包。Windows 用户解压后运行 LanBridge.exe，Mac 用户请在 Mac 上解压。手机和平板打开扫码链接即可接入。
+下载 [Windows x64 托盘版](https://github.com/jacking9898/LanBridge/releases/download/v1.2.1/LanBridge-Windows-x64-1.2.1.zip) 或 [Apple Silicon 版](https://github.com/jacking9898/LanBridge/releases/download/v1.2.0/LanBridge-macOS-arm64.zip)。手机和平板打开扫码链接即可接入。
+
+## Windows 上启动
+
+解压后双击 **LanBridge.exe**，会自动打开本机管理页，不显示命令行窗口。双击任务栏右下角的近传图标或再次运行 EXE，均可重新打开管理页。如果没有看到图标，展开系统托盘的隐藏图标。右键近传图标可打开管理页或退出程序。退出会结束所有共享，请先保存需要的文件。
 
 ## Mac 上启动
 
 1. 把整个 **LanBridge-macOS-arm64.zip** 传到 Mac。用访达解压，将 **LanBridge.app** 拖到“应用程序”并双击。请在 Mac 上解压，以保留执行权限。建议使用 macOS 15 或以上版本。
 2. 程序会打开默认浏览器。可以用菜单栏的 **⇄ 近传 → 打开管理页** 返回页面。选择“退出近传并结束共享”前请先保存需要的内容。
-3. 如有系统提示，请在可信网络中允许近传访问本地网络和接收传入连接。接着从下方第 2 步开始。Mac 可以用 Wi-Fi 或有线网络。
+3. 如有系统提示，请在可信网络中允许近传访问本地网络和接收传入连接。Mac 可以用 Wi-Fi 或有线网络。
 
 Mac 版采用本地临时签名，没有 Apple Developer ID 签名或公证。若提示无法验证开发者，请先确认来源和完整性，参阅 [Apple 安全打开 App 的说明](https://support.apple.com/zh-cn/102445)。不需要全局关闭系统安全保护。
 
@@ -16,13 +20,13 @@ Mac 版采用本地临时签名，没有 Apple Developer ID 签名或公证。�
 
 ## 开始传输
 
-1. Windows 主机双击 **LanBridge.exe**，保留控制台窗口。程序会在默认浏览器打开本机管理页。如果没有自动打开，将控制台中含 # 和密钥的完整地址复制到本机浏览器。不要把管理地址发给别人。
+1. 在主机上启动近传。管理页面只供本机使用，不要把管理地址发给别人。其他设备请使用页面内的配对二维码或 HTTPS 地址。
 2. 选择电脑上与手机相通的 Wi-Fi 或以太网，点 **开启配对**。若 Windows 提示防火墙访问权限，只在可信的专用网络上允许。程序不会自行修改防火墙。
 3. 用手机或平板扫码，打开识别到的链接后会自动填码并申请连接。部分相机需要点一下链接。也可在另一台设备输入电脑页面的完整 https 地址和 6 位配对码。复制地址按钮只复制地址。二维码含配对码，请勿转发。
 4. 程序会为每轮配对生成临时自签名证书。浏览器可能报告证书不受信任。展开电脑上的 **查看 SHA-256 指纹**，与接收端浏览器的证书详情中 SHA-256 指纹逐字节核对。若不一致，请立即停止；若浏览器不支持核对，请换用可核对的浏览器再传敏感内容。不要安装未知根证书或全局关闭证书检查。
 5. 接收端申请连接后，核对两块屏幕显示的第二组 6 位数字，只对本人发起且核对码相同的请求点 **允许连接**。拒绝会更换配对码。
 6. 连接后仍可扫描主机上的二维码，直到 3 个接入名额用完。各设备可选择或拖放文件、发送文字。请在共享区点 **下载** 或 **复制** 保存。新接入的设备也能看到已有的全部内容。
-7. 主机选择 **结束共享** 会断开所有设备、停止局域网监听并清空临时内容。**退出程序** 或关闭控制台会停止整个程序。只关浏览器标签页不会立刻断开授权。
+7. 主机选择 **结束共享** 会断开所有设备、停止局域网监听并清空临时内容。**退出程序** 会停止整个程序。只关浏览器标签页不会立刻断开授权。
 
 ## 多设备管理
 
@@ -47,5 +51,5 @@ Mac 版采用本地临时签名，没有 Apple Developer ID 签名或公证。�
 - 源码在 src 目录，界面资源全部编译进程序。主程序采用 MIT 许可。二维码实现及 .NET 运行时的许可见 LICENSE.txt 和 notices 目录。
 - 安装 .NET 10 SDK 后，在项目根目录执行 `dotnet publish src/LanBridge.csproj -c Release -r win-x64 -o publish` 可生成 Windows 版本。
 - Apple Silicon 版执行 `dotnet publish src/LanBridge.csproj -c Release -r osx-arm64 -o publish-mac`，再用 Python 3.10+ 执行 `python3 mac/package.py publish-mac/LanBridge`。Mac 上使用系统 codesign，其他平台需要安装 rcodesign 0.29.0 并加入 PATH 或设置 RCODESIGN 指向它。可以运行 `python3 mac/package.py --verify` 重新验证压缩包。包内含可执行文件、界面资源、许可和用户说明。
-- `LanBridge.exe --loopback --no-browser` 仅用于本机测试，管理端及接收端都只监听回环地址。
-- 浏览器回归测试需要 Node.js 和 Chrome。进入 tests，执行 `npm install --no-save playwright-core@1.63.0 jsqr@1.4.0`，再运行 `node test.cjs ..\LanBridge.exe`。Mac 上运行 `node test.cjs /Applications/LanBridge.app/Contents/MacOS/LanBridge`。测试使用独立的临时浏览器上下文，并且仅对回环测试证书使用自动化测试例外。测试不加载菜单栏，不会修改日常浏览器设置。
+- `LanBridge.exe --loopback --no-browser` 仅用于自动化测试，管理端及接收端都只监听回环地址。给 Windows 测试命令追加 `--tray` 可同时验证图形子系统和托盘生命周期。
+- 浏览器回归测试需要 Node.js 和 Chrome。进入 tests，执行 `npm install --no-save playwright-core@1.63.0 jsqr@1.4.0`，再运行 `node test.cjs ..\LanBridge.exe --tray`。Mac 上运行 `node test.cjs /Applications/LanBridge.app/Contents/MacOS/LanBridge`。测试使用独立的临时浏览器上下文，并且仅对回环测试证书使用自动化测试例外。测试不加载 Mac 菜单栏，不会修改日常浏览器设置。

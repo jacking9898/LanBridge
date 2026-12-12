@@ -3,6 +3,10 @@
     <TargetFramework>net10.0</TargetFramework>
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and $([MSBuild]::IsOSPlatform('OSX'))">osx-arm64</RuntimeIdentifier>
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-x64</RuntimeIdentifier>
+    <TargetFramework Condition="'$(RuntimeIdentifier)' == 'win-x64'">net10.0-windows</TargetFramework>
+    <UseWindowsForms Condition="'$(RuntimeIdentifier)' == 'win-x64'">true</UseWindowsForms>
+    <OutputType Condition="'$(RuntimeIdentifier)' == 'win-x64'">WinExe</OutputType>
+    <ApplicationIcon Condition="'$(RuntimeIdentifier)' == 'win-x64'">LanBridge.ico</ApplicationIcon>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
@@ -13,6 +17,7 @@
     <NuGetAudit>false</NuGetAudit>
     <EnableDefaultContentItems>false</EnableDefaultContentItems>
     <Version>1.2.0</Version>
+    <Version Condition="'$(RuntimeIdentifier)' == 'win-x64'">1.2.1</Version>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="web/*" />

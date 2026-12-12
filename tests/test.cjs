@@ -2,7 +2,16 @@ const {chromium}=require('playwright-core'),{spawn}=require('child_process'),pat
 const mac=process.platform==='darwin';
 const exe=path.resolve(process.argv[2]||(mac?'../LanBridge.app/Contents/MacOS/LanBridge':'../LanBridge.exe'));
 const data=path.resolve('tmp');fs.mkdirSync(data,{recursive:true});
-const proc=spawn(exe,['--loopback','--no-browser'],{env:{...process.env,TEMP:data,TMP:data,TMPDIR:data},windowsHide:true});
+const tray=process.argv.includes('--tray')&&!mac;
+if(tray){
+ const fd=fs.openSync(exe,'r'),pe=Buffer.alloc(4096);
+ fs.readSync(fd,pe);fs.closeSync(fd);
+ const pos=pe.readUInt32LE(0x3c);
+ assert.equal(pe.readUInt32LE(pos),0x4550);
+ assert.equal(pe.readUInt16LE(pos+24+68),2,'Expected Windows GUI subsystem');
+ console.log('PASS Windows GUI subsystem');
+}
+const proc=spawn(exe,['--loopback','--no-browser',...(tray?['--tray']:[])],{env:{...process.env,TEMP:data,TMP:data,TMPDIR:data},windowsHide:!tray});
 let stdout='',browser,admin,phone;
 const ready=new Promise((resolve,reject)=>{
  proc.stdout.on('data',buf=>{stdout+=buf;const u=stdout.match(/http:\/\/127\.0\.0\.1:\d+\/#[A-F0-9]{64}/);if(u)resolve(u[0])});
@@ -160,7 +169,8 @@ async function main(){
  await admin.waitForSelector('#setup');await delay(1000);
  assert.equal(await probe(base2,'state',old).catch(()=>0),0);
  console.log('PASS new pairing, stale session and guest disconnect');
- await admin.click('#quit');await admin.click('#yes');await delay(1000);
+ await admin.click('#quit');await admin.click('#yes');
+ for(let n=0;proc.exitCode==null && n<40;n++)await delay(100);
  assert.equal(proc.exitCode,0);console.log('PASS exit');
 }
 main().catch(async e=>{console.error(e.message.slice(0,450));process.exitCode=1;

@@ -192,7 +192,7 @@ async function poll(){
   failed=0;state=s;show('offline',false);render(s);
  }catch(e){
   if(rid!==revision||stopped)return;
-  if(e.status===403){finish('连接已结束',host?'请从 Mac 菜单栏的近传重新打开管理页，或使用控制台中的完整地址。':'请重新扫描电脑上的二维码或刷新后输入配对码。');return}
+  if(e.status===403){finish('连接已结束',host?'请从 Windows 系统托盘或 Mac 菜单栏的近传重新打开管理页。':'请重新扫描电脑上的二维码或刷新后输入配对码。');return}
   if(++failed>=3){
    list([]);$('text').value='';lastList='';show('workspace',false);show('join',false);$('dialog').close();action=null;
    if(!host)set('offline','共享已结束或网络中断。如电脑已结束共享，请关闭此页或重新扫码。');
@@ -221,7 +221,7 @@ $('off').onclick=()=>ask(host?'结束共享？':'断开本机？',host||state.de
  }
 });
 $('quit').onclick=()=>ask('退出近传？','将关闭程序并清空临时内容。','退出程序',async ok=>{
- if(ok)try{await api('quit');finish('已退出近传','现在可以关闭本页面。')}catch{toast('请从菜单栏退出近传或关闭控制台')}
+ if(ok)try{await api('quit');finish('已退出近传','现在可以关闭本页面。')}catch{toast('请从系统托盘或菜单栏退出近传')}
 });
 $('pair').onsubmit=async e=>{
  e.preventDefault();const btn=$('pair').querySelector('button');btn.disabled=true;
@@ -279,7 +279,7 @@ document.ondrop=e=>{e.preventDefault();$('drop').classList.remove('drag');if(!$(
 set('role',host?'本机管理':'浏览器端');
 if(host){
  show('quit',true);
- if(!key)finish('需要本机管理地址','请从 Mac 菜单栏的近传打开管理页，或使用控制台中的完整地址。');
+ if(!key)finish('需要本机管理地址','请从 Windows 系统托盘或 Mac 菜单栏的近传重新打开管理页。');
  else{networks();poll()}
 }else{
  $('role').classList.add('guest');

@@ -10,25 +10,39 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 
-var silent = args.Contains("--no-browser");
-if (OperatingSystem.IsWindows()) {
-    Console.OutputEncoding = Encoding.UTF8;
-    Console.Title = "近传 · LanBridge";
+internal static class Program
+{
+    [STAThread]
+    static void Main(string[] args)
+    {
+        bool silent=args.Contains("--no-browser"), testing=args.Contains("--loopback");
+#if WINDOWS
+        if(!silent || (testing && args.Contains("--tray"))) {
+            try { WindowsTray.Run(testing,silent); }
+            catch(Exception ex) {
+                if(silent) throw;
+                MessageBox.Show("无法启动近传。请检查网络和系统权限。\n"+ex.Message,
+                    "近传",MessageBoxButtons.OK,MessageBoxIcon.Error);
+                Environment.ExitCode=1;
+            }
+            return;
+        }
+#endif
+        var bridge=new Bridge(testing);
+        // AppKit must stay on the process's original main thread.
+        var manager=bridge.Start().GetAwaiter().GetResult();
+        var shutdown=bridge.WaitForExit();
+        if(OperatingSystem.IsMacOS() && !silent && !args.Contains("--console")) {
+            MacMenu.Run(manager,bridge.Quit,shutdown);
+        } else {
+            Console.WriteLine("近传  LanBridge   |   关闭此窗口会结束共享\n");
+            Console.WriteLine("本机管理地址（请勿转发）\n"+manager);
+            if(!silent) try { Process.Start(new ProcessStartInfo(manager){UseShellExecute=true}); }
+            catch { Console.WriteLine("请复制上方地址到本机浏览器。"); }
+        }
+        shutdown.GetAwaiter().GetResult();
+    }
 }
-var bridge = new Bridge(args.Contains("--loopback"));
-// AppKit must stay on the process's original main thread.
-var manager = bridge.Start().GetAwaiter().GetResult();
-var shutdown = bridge.WaitForExit();
-if (OperatingSystem.IsMacOS() && !silent && !args.Contains("--console")) {
-    MacMenu.Run(manager,bridge.Quit,shutdown);
-} else {
-    Console.WriteLine("近传  LanBridge   |   关闭此窗口会结束共享\n");
-    Console.WriteLine("本机管理地址（请勿转发）\n" + manager);
-    Console.WriteLine("\n请在管理页开启配对。接收的文件请及时下载保存。");
-    if (!silent) try { Process.Start(new ProcessStartInfo(manager){UseShellExecute=true}); }
-    catch { Console.WriteLine("请复制上方地址到本机浏览器。"); }
-}
-shutdown.GetAwaiter().GetResult();
 
 sealed class Bridge(bool testing)
 {
@@ -100,7 +114,7 @@ sealed class Bridge(bool testing)
 
     public async Task WaitForExit()
     {
-        using var timer = new Timer(_=>{lock(gate) Expire();},null,1000,1000);
+        using var timer = new System.Threading.Timer(_=>{lock(gate) Expire();},null,1000,1000);
         await local!.WaitForShutdownAsync();
         await config.WaitAsync();
         try { await CloseRemote(); } finally { config.Release(); }
