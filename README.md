@@ -2,7 +2,9 @@
 
 在同一局域网内用浏览器互传文件和文字。主机支持 Windows x64 和搭载 Apple Silicon（M 系列）的 Mac。接收设备使用现代浏览器。运行时无需安装 .NET、Docker 或手机 App。程序没有公网配对服务、云存储、外部网页资源或遥测。
 
-近传 1.3.2 支持 Windows 和 Mac 主机的跨网络证书。在同一台电脑、同一用户下，只要根证书仍然有效且密钥保留，每台接收设备设置一次即可。换电脑或换系统用户需要分别设置。
+近传 1.3.3 修复了部分 Apple Silicon Mac 打开管理页时程序闪退、浏览器提示 127.0.0.1 拒绝连接的问题。Windows 用户可继续使用 1.3.2。
+
+近传从 1.3.2 起支持 Windows 和 Mac 主机的跨网络证书。在同一台电脑、同一用户下，只要根证书仍然有效且密钥保留，每台接收设备设置一次即可。换电脑或换系统用户需要分别设置。
 
 ## Windows 上启动
 
@@ -87,6 +89,7 @@ Mac 版采用本地临时签名，没有 Apple Developer ID 签名或公证。�
 - 源码在 src 目录，界面资源全部编译进程序。主程序采用 MIT 许可。二维码实现及 .NET 运行时的许可见 LICENSE.txt 和 notices 目录。
 - 安装 .NET 10 SDK 后，在项目根目录执行 `dotnet publish src/LanBridge.csproj -c Release -r win-x64 -o publish` 可生成 Windows 版本。
 - Apple Silicon 版执行 `dotnet publish src/LanBridge.csproj -c Release -r osx-arm64 -o publish-mac`，再用 Python 3.10+ 执行 `python3 mac/package.py publish-mac/LanBridge`。Mac 上使用系统 codesign，其他平台需要安装 rcodesign 0.29.0 并加入 PATH 或设置 RCODESIGN 指向它。可以运行 `python3 mac/package.py --verify` 重新验证压缩包。包内含可执行文件、界面资源、许可和用户说明。
+- Mac 菜单栏启动回归测试需通过访达或 Launch Services 加载包内的 `LSEnvironment`。解压后执行 `open -n ./LanBridge.app --args --loopback`，确认菜单栏出现“⇄ 近传”、管理页显示回环网卡且“开启配对”可用，再退出近传。自动化测试可追加 `--tray --no-browser`，从标准输出读取临时管理地址，交给测试浏览器打开。请勿记录或转发该地址。
 - `LanBridge.exe --loopback --no-browser` 仅用于自动化测试，管理端及接收端都只监听回环地址。给 Windows 测试命令追加 `--tray` 可同时验证图形子系统和托盘生命周期。
 - 浏览器回归测试需要 Node.js 和 Chrome。进入 tests，执行 `npm install --no-save playwright-core@1.63.0 jsqr@1.4.0`，再运行 `node test.cjs ..\LanBridge.exe --tray`。Mac 上运行 `node test.cjs /Applications/LanBridge.app/Contents/MacOS/LanBridge`。测试使用独立的临时浏览器上下文，并且仅对回环测试证书使用自动化测试例外。测试不加载 Mac 菜单栏，不会修改日常浏览器设置。
 - Windows 可在项目根目录执行 `node tests/identity.cjs .\LanBridge.exe` 验证跨 IP 和程序重启后的 TLS 信任。追加 1.2.5 版 EXE 路径可验证旧版文件保留且默认使用本机跨网络证书。

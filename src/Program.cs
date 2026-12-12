@@ -33,8 +33,9 @@ internal static class Program
         // AppKit must stay on the process's original main thread.
         var manager=bridge.Start().GetAwaiter().GetResult();
         var shutdown=bridge.WaitForExit();
-        if(OperatingSystem.IsMacOS() && !silent && !args.Contains("--console")) {
-            MacMenu.Run(manager,bridge.Quit,shutdown);
+        if(OperatingSystem.IsMacOS() && !args.Contains("--console") &&
+           (!silent || (testing && args.Contains("--tray")))) {
+            MacMenu.Run(manager,bridge.Quit,shutdown,silent);
         } else {
             Console.WriteLine("近传  LanBridge   |   关闭此窗口会结束共享\n");
             Console.WriteLine("本机管理地址（请勿转发）\n"+manager);

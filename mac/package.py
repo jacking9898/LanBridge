@@ -1,6 +1,4 @@
 """Package the self-contained Apple Silicon publish output, preserving Unix modes."""
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import hashlib
 import os
 import plistlib
@@ -9,8 +7,10 @@ import stat
 import struct
 import subprocess
 import sys
-import zipfile
 import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = ET.parse(ROOT / "src/LanBridge.csproj").findtext(".//Version")
@@ -35,7 +35,7 @@ def check_binary(data, info, resources):
     assert magic == 0xfade0cc0 and size <= length
     slots = dict(struct.iter_unpack(">II", data[signature+12:signature+12+count*8]))
     cd = signature + slots[0]
-    magic, size, ver, flags, hashes, ident, special, pages, limit = struct.unpack_from(">9I", data, cd)
+    magic, size, _, flags, hashes, ident, special, pages, limit = struct.unpack_from(">9I", data, cd)
     assert magic == 0xfade0c02 and flags & 2 and limit == signature
     assert data[cd+ident:].split(b"\0", 1)[0].decode() == BUNDLE_ID
     width, kind, _, exponent = struct.unpack_from(">4B", data, cd+36)
@@ -57,7 +57,9 @@ def verify(path):
         assert z.testzip() is None
         assert z.getinfo(BINARY).external_attr >> 16 == stat.S_IFREG | 0o755
         info = z.read(APP + "/Contents/Info.plist")
-        assert plistlib.loads(info)["CFBundleExecutable"] == "LanBridge"
+        metadata = plistlib.loads(info)
+        assert metadata["CFBundleExecutable"] == "LanBridge"
+        assert metadata["LSEnvironment"]["DOTNET_EnableHWIntrinsic"] == "0"
         resources = z.read(APP + "/Contents/_CodeSignature/CodeResources")
         for entry, value in plistlib.loads(resources)["files2"].items():
             assert "\\" not in entry
@@ -86,6 +88,9 @@ def package(binary):
             "CFBundleVersion": VERSION, "CFBundleShortVersionString": VERSION,
             "CFBundleInfoDictionaryVersion": "6.0", "CFBundleDevelopmentRegion": "zh_CN",
             "LSUIElement": True, "NSHighResolutionCapable": True,
+            # Set this before CoreCLR starts. With AppKit active on macOS
+            # 27, Kestrel can crash on the first browser connection.
+            "LSEnvironment": {"DOTNET_EnableHWIntrinsic": "0"},
             "NSLocalNetworkUsageDescription": "近传需要在选定的本地网络上接收您授权的设备连接，以便互传文件和文字。",
         }
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))

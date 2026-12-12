@@ -40,7 +40,7 @@ static class MacMenu
         Invoke(alert,Sel("release"));
     }
 
-    public static void Run(string address,Action stop,Task shutdown)
+    public static void Run(string address,Action stop,Task shutdown,bool silent)
     {
         NativeLibrary.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
         var pool=Obj("NSAutoreleasePool","new");
@@ -65,7 +65,8 @@ static class MacMenu
         Set(menu,Sel("addItem:"),Obj("NSMenuItem","separatorItem"));
         Add("退出近传并结束共享","quitBridge:","q");
         Set(status,Sel("setMenu:"),menu);
-        ShowManager();
+        if(silent) Console.WriteLine(address);
+        else ShowManager();
         _=shutdown.ContinueWith(_=>{
             var threadPool=Obj("NSAutoreleasePool","new");
             OnMainThread(app,Sel("performSelectorOnMainThread:withObject:waitUntilDone:"),Sel("terminate:"),0,0);
