@@ -8,6 +8,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 
 internal static class Program
@@ -18,7 +19,7 @@ internal static class Program
         bool silent=args.Contains("--no-browser"), testing=args.Contains("--loopback");
 #if WINDOWS
         if(!silent || (testing && args.Contains("--tray"))) {
-            try { WindowsTray.Run(testing,silent); }
+            try { WindowsTray.Run(testing,silent,args is ["--iphone-setup",var ip]?ip:null); }
             catch(Exception ex) {
                 if(silent) throw;
                 MessageBox.Show("无法启动近传。请检查网络和系统权限。\n"+ex.Message,
@@ -63,7 +64,48 @@ sealed class Bridge(bool testing)
     readonly Dictionary<(string Session,string Owner),long> writing = [];
     readonly Dictionary<string,Device> guests = [];
     readonly List<Device> pending = [];
+    // Only coarse connection stages are shown to the local host, never request
+    // headers, query strings, pairing codes or file contents.
+    record Event(string Time,string Ip,int Connection,string Stage);
+    readonly ConnectionLog log=new(testing);
+    int nextConnection;
+    long mark;
+    readonly List<Event> recent = [];
+    void Observe(IPAddress? source,string stage,int id=0)
+    {
+        lock(gate) {
+            if(address==null) return;
+            var now=DateTime.Now;
+            if(id!=0 && stage=="已连到主机" && mark!=0)
+                stage+=$" · 距手动标记 {Elapsed(mark)}";
+            recent.Insert(0,new(now.ToString("HH:mm:ss.fff"),source?.ToString()??"",id,stage));
+            if(recent.Count>100) recent.RemoveAt(100);
+            log.Add($"{now:yyyy-MM-dd HH:mm:ss.fff}  #{id}  {stage}");
+        }
+    }
+    static int Number(HttpContext ctx) =>
+        ctx.Features.Get<Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature>()?
+            .Items["LanBridge.Number"] is int id ? id : 0;
+
+    // Navigation timings are optional, approximate and supplied by the browser.
+    // Never write raw request strings, URLs or headers to the trace.
+    void BrowserReady(HttpContext ctx)
+    {
+        var timings=ctx.Request.Headers["X-Page-Ms"].ToString();
+        string stage="配对页已加载";
+        if(timings.Length<=34 && Regex.IsMatch(timings,@"\A[0-9]{1,6}(,[0-9]{1,6}){4}\z")) {
+            var t=timings.Split(',');
+            stage+=$" · 浏览器报告（ms）连接前 {t[0]}，TCP {t[1]}，TLS {t[2]}，等首字节 {t[3]}，接收及启动 {t[4]}";
+        }
+        Observe(ctx.Connection.RemoteIpAddress,stage,Number(ctx));
+    }
     WebApplication? local, remote;
+    record Enrollment(string Url,string Ip,string Name,string Fingerprint,string ValidUntil,DateTime Deadline) {
+        public int Visits {get;set;}
+        public int Downloads {get;set;}
+        public string? Response {get;set;}
+    }
+    Enrollment? enrollment;
     X509Certificate2? cert;
     string? address, fingerprint, pin;
     string generation = Secret();
@@ -80,7 +122,11 @@ sealed class Bridge(bool testing)
 
     Adapter[] Networks()
     {
-        if (testing) return [new(IPAddress.Loopback,IPAddress.Parse("255.0.0.0"),"Loopback",true)];
+        if(testing) {
+            var mask=IPAddress.Parse("255.0.0.0");
+            var first=new Adapter(IPAddress.Loopback,mask,"Loopback",true);
+            return OperatingSystem.IsWindows()?[first,new(IPAddress.Parse("127.0.0.2"),mask,"Loopback 2",false)]:[first];
+        }
         return NetworkInterface.GetAllNetworkInterfaces()
             .Where(n => n.OperationalStatus == OperationalStatus.Up &&
                 (n.NetworkInterfaceType is NetworkInterfaceType.Wireless80211 or NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet
@@ -103,11 +149,12 @@ sealed class Bridge(bool testing)
         return b.Length == 4 && mask[0] != 0 && Enumerable.Range(0,4).All(i=>(a[i]&mask[i])==(b[i]&mask[i]));
     }
 
-    public async Task<string> Start()
+    public async Task<string> Start(string? setupIp=null)
     {
         local = Server(null,null);
         await local.StartAsync();
         local.Lifetime.ApplicationStopping.Register(()=>{lock(gate) Clear();});
+        if(setupIp!=null)await Configure("certificate",setupIp);
         return local.Urls.Single() + "/#" + admin;
     }
     public void Quit() => local!.Lifetime.StopApplication();
@@ -119,6 +166,7 @@ sealed class Bridge(bool testing)
         await config.WaitAsync();
         try { await CloseRemote(); } finally { config.Release(); }
         await local!.DisposeAsync();
+        await log.Stop();
     }
 
     WebApplication Server(Adapter? net, X509Certificate2? tls)
@@ -134,23 +182,72 @@ sealed class Bridge(bool testing)
             o.Limits.MaxConcurrentConnections=48;
             o.Listen(net?.Ip ?? IPAddress.Loopback,0,listen=>{
                 listen.Protocols=HttpProtocols.Http1;
-                if(tls!=null) listen.UseHttps(tls);
+                if(tls!=null) {
+                    listen.Use(next=>async connection=>{
+                        var source=(connection.RemoteEndPoint as IPEndPoint)?.Address;
+                        var start=Stopwatch.GetTimestamp();
+                        connection.Items["LanBridge.Start"]=start;
+                        int id=Interlocked.Increment(ref nextConnection);
+                        connection.Items["LanBridge.Number"]=id;
+                        Observe(source,"已连到主机",id);
+                        try { await next(connection); }
+                        finally {
+                            if(!connection.Items.ContainsKey("LanBridge.Tls"))
+                                Observe(source,$"HTTPS 握手未完成 · {Elapsed(start)}",id);
+                            else if(!connection.Items.ContainsKey("LanBridge.Request"))
+                                Observe(source,$"浏览器尚未请求页面 · 连接关闭于 {Elapsed(start)}",id);
+                        }
+                    });
+                    listen.UseHttps(tls);
+                    listen.Use(next=>connection=>{
+                        connection.Items["LanBridge.Tls"]=true;
+                        var start=(long)connection.Items["LanBridge.Start"]!;
+                        connection.Items["LanBridge.SecureAt"]=Stopwatch.GetTimestamp();
+                        Observe((connection.RemoteEndPoint as IPEndPoint)?.Address,$"已建立 HTTPS 连接 · {Elapsed(start)}",(int)connection.Items["LanBridge.Number"]!);
+                        return next(connection);
+                    });
+                }
             });
         });
         var app=b.Build();
+        string scriptPolicy="'self'";
         app.Use(async (ctx,next)=>{
             var conn=ctx.Connection;
             var target=$"{conn.LocalIpAddress}:{conn.LocalPort}";
             var req=ctx.Request;
+            if(!host) {
+                ctx.Features.Get<Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature>()?
+                    .Items.TryAdd("LanBridge.Request",true);
+            }
             if (req.Host.Value!=target || (net!=null && !SameNetwork(net,conn.RemoteIpAddress)) ||
                 (req.Method=="POST" && req.Headers.Origin.ToString()!=req.Scheme+"://"+target)) {
+                if(!host) Observe(conn.RemoteIpAddress,"网段或请求来源不匹配",Number(ctx));
                 ctx.Response.StatusCode=403; return;
             }
             var h=ctx.Response.Headers;
             h.CacheControl="no-store";
             h["Referrer-Policy"]="same-origin";
             h["X-Content-Type-Options"]="nosniff";
-            h["Content-Security-Policy"]="default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'";
+            h["Content-Security-Policy"]=$"default-src 'self'; script-src {scriptPolicy}; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'";
+            if(!host && (req.Path=="/" || req.Path=="/api/join")) {
+                var start=Stopwatch.GetTimestamp();
+                var id=Number(ctx);
+                var ip=conn.RemoteIpAddress;
+                bool page=req.Path=="/";
+                if(page) {
+                    var attrs=ctx.Features.Get<Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature>();
+                    string wait=attrs?.Items["LanBridge.SecureAt"] is long stamp ? $" · 距握手成功 {Elapsed(stamp)}" : "";
+                    Observe(ip,"浏览器已请求配对页"+wait,id);
+                } else {
+                    if(req.Headers.ContainsKey("X-Page-Ms")) BrowserReady(ctx);
+                    Observe(ip,"已收到配对申请",id);
+                }
+                ctx.Response.OnCompleted(()=>{
+                    var kind=page?"配对页":"申请";
+                    Observe(ip,$"{kind}响应 HTTP {ctx.Response.StatusCode} · 主机处理 {Elapsed(start)}",id);
+                    return Task.CompletedTask;
+                });
+            }
             try { await next(); }
             catch (OperationCanceledException) { ctx.Abort(); }
             catch (Exception) {
@@ -158,19 +255,40 @@ sealed class Bridge(bool testing)
                 else {ctx.Response.StatusCode=500;await ctx.Response.WriteAsync("操作未完成，请重试");}
             }
         });
-        foreach(var (file,mime) in new[]{("index.html","text/html; charset=utf-8"),("app.js","text/javascript"),("qr.js","text/javascript"),("style.css","text/css"),("icon.svg","image/svg+xml")}) {
-            using var stream=typeof(Bridge).Assembly.GetManifestResourceStream("LanBridge.web."+file)!;
-            using var ms=new MemoryStream();
-            stream.CopyTo(ms);
-            byte[] bytes=ms.ToArray();
-            app.MapGet(file=="index.html"?"/":"/"+file,()=> Results.Bytes(bytes,mime));
+        // Deliver the guest UI in one response so mobile browsers don't need
+        // several new connections to a temporary self-signed HTTPS endpoint.
+        var js=Resource("app.js");
+        var css=Resource("style.css");
+        var icon=Resource("icon.svg");
+        var html=Resource("index.html").Replace("__VERSION__",typeof(Bridge).Assembly.GetName().Version!.ToString(3));
+        if(host) {
+            var qr=Resource("qr.js");
+            app.MapGet("/qr.js",()=>Results.Text(qr,"text/javascript"));
+            app.MapGet("/app.js",()=>Results.Text(js,"text/javascript"));
+            app.MapGet("/style.css",()=>Results.Text(css,"text/css"));
+            app.MapGet("/icon.svg",()=>Results.Text(icon,"image/svg+xml"));
+        } else {
+            scriptPolicy="'sha256-"+Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(js)))+"'";
+            html=html.Replace("/icon.svg","data:image/svg+xml;base64,"+Convert.ToBase64String(Encoding.UTF8.GetBytes(icon)))
+                .Replace("<link rel=\"stylesheet\" href=\"/style.css\">","<style>"+css+"</style>")
+                .Replace("<script defer src=\"/qr.js\"></script>","")
+                .Replace("<script defer src=\"/app.js\"></script>","")
+                .Replace("</body>","<script>"+js+"</script></body>");
+            app.MapPost("/ready",(HttpContext ctx)=>{
+                BrowserReady(ctx);
+                return Results.NoContent();
+            });
         }
+        app.MapGet("/",()=>Results.Text(html,"text/html; charset=utf-8"));
         app.MapPost("/api/{op}", (HttpContext c,string op)=>Handle(c,op,host));
         return app;
     }
 
+    static string Elapsed(long start) => $"{Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms";
+
     void Clear()
     {
+        enrollment=null;
         stop.Cancel();
         stop=new();
         foreach(var i in items) i.File?.Dispose();
@@ -179,6 +297,7 @@ sealed class Bridge(bool testing)
         generation=Secret();
         foreach(var d in guests.Values) d.Stop.Cancel();
         guests.Clear();
+        mark=0;
         pending.Clear();
         serial=0;
         pin=null;
@@ -200,6 +319,7 @@ sealed class Bridge(bool testing)
     }
     void Expire()
     {
+        if(enrollment!=null && enrollment.Deadline<=Now) EndSession();
         pending.RemoveAll(d=>d.Deadline<=Now);
         if(pin!=null && inviteUntil<=Now) {
             if(guests.Count==0) EndSession();
@@ -223,7 +343,10 @@ sealed class Bridge(bool testing)
     }
     async Task CloseRemote()
     {
-        lock(gate) { Clear(); address=fingerprint=null; }
+        lock(gate) {
+            Observe(null,"局域网监听结束");
+            Clear(); address=fingerprint=null;
+        }
         if(remote!=null) {
             await remote.StopAsync(TimeSpan.FromSeconds(2));
             await remote.DisposeAsync();
@@ -231,6 +354,82 @@ sealed class Bridge(bool testing)
         }
         cert?.Dispose();cert=null;
     }
+    static string Resource(string name) {
+        using var stream=typeof(Bridge).Assembly.GetManifestResourceStream("LanBridge.web."+name)!;
+        using var reader=new StreamReader(stream);
+        return reader.ReadToEnd().ReplaceLineEndings("\n");
+    }
+
+    // Separate short-lived listener. There are no API, pairing, admin or file
+    // routes here. The profile carries only the public DER root.
+    const string RootPath="/LanBridge.cer";
+    WebApplication CertificateServer(Adapter net,byte[] root)
+    {
+        var b=WebApplication.CreateSlimBuilder(new WebApplicationOptions {
+            Args=[], ContentRootPath=AppContext.BaseDirectory, EnvironmentName="Production"
+        });
+        b.Logging.ClearProviders();
+        b.WebHost.ConfigureKestrel(o=>{
+            o.AddServerHeader=false;
+            o.Limits.MaxRequestBodySize=0;
+            o.Limits.MaxConcurrentConnections=12;
+            o.Listen(net.Ip,0,l=>l.Protocols=HttpProtocols.Http1);
+        });
+        var app=b.Build();
+        var profile=AppleProfile.Create(root);
+        var script=Resource("setup.js");
+        var hash=Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(script)));
+        var setup=Resource("setup.html").Replace("__SCRIPT__",script);
+        app.Use(async (c,next)=>{
+            if(!SameNetwork(net,c.Connection.RemoteIpAddress) ||
+                c.Request.Host.Value!=$"{net.Ip}:{c.Connection.LocalPort}") {
+                c.Response.StatusCode=403;return;
+            }
+            var start=Stopwatch.GetTimestamp();
+            Enrollment current;
+            var page=c.Request.Path=="/";
+            var track=c.Request.Method=="GET" && !c.Request.Headers.ContainsKey("Purpose") &&
+                (page || c.Request.Path==AppleProfile.DownloadPath || c.Request.Path==RootPath);
+            lock(gate) {
+                if(enrollment==null || enrollment.Deadline<=Now){c.Response.StatusCode=410;return;}
+                current=enrollment;
+                if(track) {
+                    if(page)current.Visits++; else current.Downloads++;
+                    current.Response=null;
+                }
+            }
+            if(track) {
+                var kind=page?"证书设置页":c.Request.Path==RootPath?"电脑根证书":"iPhone 描述文件";
+                var id=Interlocked.Increment(ref nextConnection);
+                void Record(string stage)=>log.Add($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}  #{id}  {stage}");
+                Record($"已请求{kind}");
+                var aborted=c.RequestAborted;
+                c.Response.OnCompleted(()=>{
+                    var status=aborted.IsCancellationRequested?"连接中断":$"响应 HTTP {c.Response.StatusCode}";
+                    var summary=$"{kind}{status} · 主机处理 {Elapsed(start)}";
+                    Record(summary);
+                    lock(gate) if(ReferenceEquals(enrollment,current) && (!page || current.Downloads==0))
+                        current.Response=summary;
+                    return Task.CompletedTask;
+                });
+            }
+            c.Response.Headers.CacheControl="no-store";
+            c.Response.Headers["X-Content-Type-Options"]="nosniff";
+            c.Response.Headers["Referrer-Policy"]="no-referrer";
+            c.Response.Headers["Content-Security-Policy"]=$"default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+            await next();
+        });
+        app.MapGet("/",(HttpContext c)=>Results.Text(setup.Replace("__ADDRESS__",
+            $"http://{net.Ip}:{c.Connection.LocalPort}{AppleProfile.DownloadPath}"),"text/html; charset=utf-8"));
+        // The DER file and the Apple profile contain exactly the same public root.
+        app.MapGet(RootPath,()=>Results.Bytes(root,"application/pkix-cert","LanBridge.cer"));
+        app.MapGet(AppleProfile.DownloadPath,(HttpContext c)=>{
+            c.Response.Headers.ContentDisposition="inline; filename=\"LanBridge.mobileconfig\"";
+            return Results.Bytes(profile,"application/x-apple-aspen-config");
+        });
+        return app;
+    }
+
     async Task<IResult> Configure(string op,string ip)
     {
         await config.WaitAsync();
@@ -239,26 +438,35 @@ sealed class Bridge(bool testing)
             var net=Networks().FirstOrDefault(n=>n.Ip.ToString()==ip);
             if(net==null) return Error(400,"找不到这个局域网地址，请刷新后重试");
             lock(gate) if(pin!=null || guests.Count>0) return Error(409,"已经开启，请先结束当前连接");
+            bool confirmed=op=="trust";
+            if(confirmed && (enrollment==null || enrollment.Ip!=ip))
+                return Error(409,"请重新打开证书设置");
             if(remote!=null) await CloseRemote();
-            using var key=RSA.Create(2048);
-            var req=new CertificateRequest("CN=LanBridge",key,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
-            var san=new SubjectAlternativeNameBuilder();
-            san.AddIpAddress(net.Ip);
-            req.CertificateExtensions.Add(san.Build());
-            req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection {new Oid("1.3.6.1.5.5.7.3.1")},false));
-            using var generated=req.CreateSelfSigned(Now.AddMinutes(-5),Now.AddDays(1));
-            cert=X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx),null);
+            var identity=HostIdentity.Load(net.Ip,testing);
+            cert=identity.Server;
+            if(op=="certificate") {
+                remote=CertificateServer(net,identity.Root);
+                await remote.StartAsync();
+                lock(gate) {
+                    enrollment=new(remote.Urls.Single()+"/",ip,identity.Name,
+                        identity.Fingerprint,identity.ValidUntil!,Now.AddMinutes(8));
+                }
+                return Results.Ok();
+            }
             remote=Server(net,cert);
             await remote.StartAsync();
             lock(gate) {
+                recent.Clear();
                 address=remote.Urls.Single();
+                Observe(null,"开启配对 · "+typeof(Bridge).Assembly.GetName().Version!.ToString(3));
                 fingerprint=cert.GetCertHashString(HashAlgorithmName.SHA256);
                 OpenInvite(); attempts.Clear();
             }
             return Results.Ok();
-        } catch(Exception) {
+        } catch(Exception e) {
             await CloseRemote();
-            return Error(500,"无法开启 HTTPS，请确认网卡可用后重试");
+            if(testing)return Error(500,e.ToString());
+            return Error(500,"无法加载证书或开启监听。请检查系统时间、密钥访问权限和网络。");
         } finally { config.Release(); }
     }
 
@@ -276,7 +484,7 @@ sealed class Bridge(bool testing)
             token=form["session"].ToString(); value=form["id"].ToString();
         }
         if(host && token!=admin) return Deny();
-        if(host && op is "on" or "off") return await Configure(op,value);
+        if(host && op is "on" or "off" or "certificate" or "host" or "trust") return await Configure(op,value);
         if(host && op=="quit") {
             _=Task.Run(async ()=>{await Task.Delay(350); local!.Lifetime.StopApplication();});
             return Results.Ok();
@@ -307,6 +515,21 @@ sealed class Bridge(bool testing)
             if(!host && op=="state" && pending.Find(p=>p.Key==token && p.Ip==ip) is Device waiting)
                 return Results.Json(new {waiting=true,code=waiting.Code,name=waiting.Name});
             if(!Valid(token,ip,host)) return Deny();
+            if(host && op=="mark") {
+                if(pin==null || generation!=req.Headers["X-Generation"].ToString())
+                    return Error(409,"请先开启配对");
+                mark=Stopwatch.GetTimestamp();
+                Observe(null,"手动标记扫码开始");
+                return Results.Ok();
+            }
+            if(host && op=="renew") {
+                // Keep the scanned link valid while the user checks the certificate.
+                // Do not extend an active session or reset the attempt limit.
+                if(guests.Count!=0 || pin==null || pin!=value || generation!=req.Headers["X-Generation"].ToString())
+                    return Error(409,"配对状态已变化，请查看当前二维码");
+                inviteUntil=Now.AddMinutes(5);
+                return Results.Ok();
+            }
             var me=host?null:guests[token];
             owner=me?.Id??"host";
             end=(me?.Stop??stop).Token;
@@ -338,6 +561,8 @@ sealed class Bridge(bool testing)
                 var d=pending.Find(p=>p.Id==value);
                 if(d==null || pin==null) return Error(409,"申请已失效");
                 pending.Remove(d);
+                Observe(null,(op=="allow"?"主机允许连接":"主机拒绝连接")+
+                    $" · 等待确认 {Math.Max(0,(Now-d.Deadline.AddSeconds(-60)).TotalMilliseconds):F0} ms");
                 if(op=="allow") {
                     if(guests.Count>=Capacity) return Error(409,"设备已满");
                     guests.Add(d.Key,d);
@@ -347,7 +572,11 @@ sealed class Bridge(bool testing)
                 return Results.Ok();
             }
             if(op=="state") return Results.Json(new {
+                enrollment=host?enrollment:null,
+                setupSeconds=host&&enrollment!=null?Math.Max(0,(int)(enrollment.Deadline-Now).TotalSeconds):0,
                 address=host?address:null, fingerprint=host?fingerprint:null,pin=host?pin:null,
+                recent=host?recent.ToArray():null,
+                logPath=host&&!log.Failed?log.PathName:null,
                 requests=host?pending.Select(d=>new {id=d.Id,ip=d.Ip,code=d.Code,name=d.Name}).ToArray():null,
                 connected=guests.Count>0, capacity=Capacity, self=me?.Label??"主机",
                 devices=guests.Values.Select(p=>new {id=host?p.Id:null,ip=host||p.Id==owner?p.Ip:null,name=p.Label,mine=p.Id==owner}).ToArray(),

@@ -44,9 +44,151 @@ async function main(){
  };
  admin=await newTab(false);
  await admin.goto(url);await admin.waitForSelector('#on');await shot(admin,'start');
- await admin.click('#on');await admin.waitForSelector('#pin');await shot(admin,'qr');
+ assert.equal(await admin.locator('#identity,#certChoice').count(),0);
+ assert.equal(await admin.locator('#net').count(),1);
+ await admin.click('#certificate');await admin.waitForSelector('#caQr');await shot(admin,'certificate');
+ const certUrl=await admin.innerText('#caAddr');
+ assert.match(certUrl,/^http:\/\/127\.0\.0\.1:\d+\/$/);
+ assert.equal(await admin.innerText('#certificate').catch(()=>''),'首次设置 · 安装与信任证书');
+ assert.equal(await admin.locator('#trustHelp details').count(),3);
+ const safari=await newTab(true,'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile Safari/604.1');
+ await safari.goto(certUrl);
+ const guide=await safari.locator('body').textContent();
+ for(const t of ['已下载描述文件','Profile Downloaded','证书信任设置','Certificate Trust Settings','Download complete','Chrome','8 分钟','完全信任'])assert.ok(guide.includes(t),t);
+ await safari.setViewportSize({width:320,height:700});
+ assert.equal(await safari.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ await safari.setViewportSize({width:390,height:844});
+ assert.equal(await safari.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ await shot(safari,'profile');
+ const link=safari.getByRole('link',{name:'下载描述文件'});
+ assert.equal(await link.getAttribute('href'),'/LanBridge.mobileconfig');
+ await admin.getByText(/证书设置页响应 HTTP 200/).waitFor();
+ const ios=await newTab(true,'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 CriOS/142.0 Mobile Safari/604.1');
+ await ios.goto(certUrl+'?ignore=1#ignored');
+ const direct=certUrl+'LanBridge.mobileconfig';
+ assert.equal(await ios.inputValue('#profileUrl'),direct);
+ assert.ok(await ios.isVisible('#copyUrl'));
+ await ios.setViewportSize({width:320,height:700});
+ assert.ok(await ios.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ await shot(ios,'chrome-setup');
+ await ios.evaluate(()=>{
+  Object.defineProperty(navigator,'clipboard',{value:undefined});
+  document.execCommand=op=>{
+   const f=document.activeElement;
+   window.copied=f.value.slice(f.selectionStart,f.selectionEnd);
+   return op==='copy';
+  }
+ });
+ await ios.click('#copyUrl');
+ assert.equal(await ios.evaluate(()=>window.copied),direct);
+ await ios.getByText(/已复制。打开 Safari/).waitFor();
+ await ios.evaluate(()=>document.execCommand=()=>false);
+ await ios.click('#copyUrl');
+ await ios.getByText(/请长按上方地址/).waitFor();
+ await ios.close();
+ console.log('PASS phone Chrome copy target, denied clipboard fallback and single host certificate UI');
+ const download=await fetch(new URL(await link.getAttribute('href'),certUrl));
+ await admin.getByText(/iPhone 描述文件响应 HTTP 200/).waitFor();
+ await safari.close();
+ assert.equal(download.status,200);
+ assert.equal(download.headers.get('content-type'),'application/x-apple-aspen-config');
+ const xml=await download.text();
+ assert.equal((xml.match(/<dict>/g)||[]).length,2);
+ assert.equal((xml.match(/<data>/g)||[]).length,1);
+ assert.match(xml,/<string>com\.apple\.security\.root<\/string>/);
+ assert.ok(!xml.includes('com.apple.mdm')&&!xml.includes('com.apple.vpn'));
+ const root=new (require('node:crypto').X509Certificate)(Buffer.from(xml.match(/<data>([^<]+)<\/data>/)[1],'base64'));
+ assert.ok(root.ca&&root.verify(root.publicKey));
+ assert.equal(root.fingerprint256.replaceAll(':',' '),await admin.textContent('#caFp'));
+ assert.equal((await fetch(new URL('/api/state',certUrl),{method:'POST'})).status,404);
+ const cerUrl=new URL('/LanBridge.cer',certUrl);
+ const file=await fetch(cerUrl);
+ assert.equal(file.status,200);
+ assert.equal(file.headers.get('content-type'),'application/pkix-cert');
+ assert.equal(file.headers.get('cache-control'),'no-store');
+ assert.deepEqual(Buffer.from(await file.arrayBuffer()),root.raw);
+ assert.equal((await fetch(new URL('/LanBridge.pfx',certUrl))).status,404);
+ assert.equal((await fetch(new URL('/LanBridge.cer',url))).status,404);
+ for(const [id,ua,term] of [['mac','Macintosh; Intel Mac OS X 10_15_7','Secure Sockets Layer'],['windows','Windows NT 10.0; Win64; x64','Trusted Root Certification Authorities']]){
+  const desktop=await newTab(false,'Mozilla/5.0 ('+ua+') AppleWebKit/537.36 Chrome/138.0 Safari/537.36');
+  await desktop.goto(certUrl);
+  assert.ok(await desktop.isVisible('#'+id));
+  assert.ok((await desktop.innerText('body')).includes(term));
+  assert.equal(await desktop.isVisible('#ios'),false);
+  const [dl]=await Promise.all([desktop.waitForEvent('download'),desktop.click('#desktop a')]);
+  assert.equal(dl.suggestedFilename(),'LanBridge.cer');
+  assert.deepEqual(fs.readFileSync(await dl.path()),root.raw);
+  await shot(desktop,'setup-'+id);
+  await desktop.setViewportSize({width:320,height:720});
+  assert.ok(await desktop.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await desktop.click('button[aria-controls=ios]');
+  assert.ok(await desktop.isVisible('#ios'));
+  assert.ok(!await desktop.isVisible('#desktop'));
+  await desktop.close();
+ }
+ await admin.getByText(/电脑根证书响应 HTTP 200/).waitFor();
+ console.log('PASS macOS and Windows guides, real .cer downloads identical to iOS public root, manual switching');
+ assert.equal(await admin.isVisible('#qr'),false);
+ await admin.click('#pairedTrust');await admin.waitForSelector('#pin');await shot(admin,'qr');
+ assert.equal(await fetch(certUrl).then(r=>r.status).catch(()=>0),0);
+ assert.equal(await fetch(cerUrl).then(r=>r.status).catch(()=>0),0);
  const base=await admin.innerText('#addr'),pin=await admin.innerText('#pin');
+ const before=await admin.textContent('#fp');
+ await admin.waitForFunction(()=>/^4:5[0-7]/.test(document.querySelector('#time').textContent));
+ await admin.click('#renew');
+ await admin.waitForFunction(()=>/^(5:00|4:59)/.test(document.querySelector('#time').textContent));
+ assert.equal(await admin.innerText('#addr'),base);
+ assert.equal(await admin.innerText('#pin'),pin);
+ assert.equal(await admin.textContent('#fp'),before);
+ assert.equal(await probe(base,'renew'),403);
+ console.log('PASS host-only timer renewal without replacing address, PIN or certificate');
  assert.match(base,/^https:\/\/127.0.0.1:\d+$/);
+ const saw=text=>admin.waitForFunction(t=>document.querySelector('#recent').textContent.includes(t),text);
+ await admin.click('#diagnosis summary');await admin.click('#mark');await saw('手动标记扫码开始');
+ await admin.waitForSelector('#hint');
+ const stalled=require('node:net').connect(Number(new URL(base).port),'127.0.0.1');
+ await new Promise((ok,bad)=>{stalled.once('connect',ok);stalled.once('error',bad)});
+ await saw('距手动标记');await delay(550);stalled.destroy();
+ await admin.waitForFunction(()=>/握手未完成 · \d{3,} ms/.test(document.querySelector('#recent').textContent));
+ assert.equal(await probe(base,'mark'),403);
+ console.log('PASS marker, delayed connection without TLS, host-only diagnostics');
+ // The normal test browser is allowed to trust the local test certificate.
+ // Check the real rejection path first with a separate validating HTTPS client.
+ const certificateError=await new Promise(resolve=>{
+  https.get(base,{agent:false,rejectUnauthorized:true},res=>{res.resume();resolve('unexpected-success')})
+   .on('error',e=>resolve(e.code));
+ });
+ assert.ok(['SELF_SIGNED_CERT_IN_CHAIN','UNABLE_TO_VERIFY_LEAF_SIGNATURE','UNABLE_TO_GET_ISSUER_CERT_LOCALLY'].includes(certificateError),certificateError);
+ const validate=address=>new Promise((ok,bad)=>{
+  https.get(address,{ca:root.toString(),rejectUnauthorized:true,agent:false},res=>{
+   assert.ok(res.socket.authorized);assert.equal(res.statusCode,200);
+   const peer=res.socket.getPeerCertificate();assert.equal(peer.subjectaltname,'IP Address:127.0.0.1');
+   res.resume();ok(peer.fingerprint256);
+  }).on('error',bad)
+ });
+ const leafFingerprint=await validate(base);
+ assert.equal(leafFingerprint.replaceAll(':',' '),before);
+ console.log('PASS certificate-only setup, root fingerprint, private CA verified by strict TLS');
+ await admin.waitForFunction(()=>/握手未完成|尚未请求页面/.test(document.querySelector('#recent').textContent));
+ const compat=await newTab(true);
+ await compat.addInitScript(()=>{
+  Object.defineProperty(window,'sessionStorage',{get(){throw new DOMException('Storage disabled','SecurityError')}});
+  Object.defineProperty(AbortSignal,'timeout',{value:undefined});
+  HTMLFormElement.prototype.requestSubmit=undefined;
+ });
+ const requests=[];
+ compat.on('request',r=>requests.push(new URL(r.url()).pathname));
+ await compat.goto(base);await compat.waitForSelector('#pair');await saw('配对页已加载');
+ await admin.waitForFunction(()=>/已建立 HTTPS 连接 · \d+ ms/.test(document.querySelector('#recent').textContent));
+ assert.ok(!requests.some(p=>/\.(css|js|svg)$/.test(p)));
+ await compat.goto(base+'/#'+pin);await compat.waitForSelector('#verify');
+ await saw('已收到配对申请');
+ await saw('申请响应 HTTP 200');
+ await saw('浏览器报告');
+ await admin.click('.reject');await compat.waitForSelector('#message');await compat.close();
+ await admin.waitForFunction(p=>document.getElementById('pin').innerText!==p,pin);
+ const refreshed=await admin.innerText('#pin');
+ console.log('PASS certificate rejection diagnosis, guest page without subresources, blocked storage and QR auto-join');
  assert.equal(await probe(base,'state'),403);
  assert.equal(await probe(base,'state',url.split('#')[1]),403);
  assert.equal(await probe(base,'join','','https://invalid.example'),403);
@@ -55,17 +197,22 @@ async function main(){
  await admin.setInputFiles('#picker',{name,mimeType:'text/plain',buffer:body});
  await admin.getByText(name,{exact:true}).waitFor();
  phone=await newTab(true,'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)');
- await phone.goto(base+'/#'+pin);await phone.waitForSelector('#verify');
+ await phone.goto(base+'/#'+refreshed);await phone.waitForSelector('#verify');
  await admin.waitForSelector('.request');
  assert.equal(await admin.innerText('.verifyCode'),await phone.innerText('#verify'));
  assert.equal(await phone.locator('.row').count(),0);
  await admin.click('.reject');await phone.waitForSelector('#message');
- await admin.waitForFunction(p=>document.getElementById('pin').innerText!==p,pin);
+ await admin.waitForFunction(p=>document.getElementById('pin').innerText!==p,refreshed);
  console.log('PASS reject and rotate code');
  const pin2=await admin.innerText('#pin');
  await phone.goto(base);await phone.fill('#code',pin2);await phone.click('#pair button');
  await admin.click('.allow');
  await phone.getByText(name,{exact:true}).waitFor();
+ await admin.waitForSelector('#renew',{state:'hidden'});
+ assert.equal(await phone.evaluate(async()=>{
+  const response=await fetch('/api/state',{method:'POST',headers:{'X-Session':sessionStorage.getItem('key')}});
+  return (await response.json()).recent
+ }),null);
  await shot(phone,'mobile');
  await assertDownload(phone,name,body);console.log('PASS host to guest');
  const f2=Buffer.alloc(2097153,111);
@@ -154,12 +301,16 @@ async function main(){
  await fourth.getByText('其他设备仍能传输',{exact:true}).waitFor();
  console.log('PASS per-device kick, pause, resume, replace and voluntary leave');
  await admin.click('#off');await admin.click('#yes');await admin.waitForSelector('#setup');
+ await saw('局域网监听结束');
+ await admin.waitForSelector('#copyLog');
  assert.equal(await admin.locator('.row').count(),0);
  assert.equal(fs.readdirSync(data).filter(n=>n.startsWith('LanBridge-')).length,0);
  assert.equal(await probe(base,'state',old).catch(()=>0),0);
  console.log('PASS temp cleanup + listener shutdown');
  await admin.click('#on');await admin.waitForSelector('#pin');
  const base2=await admin.innerText('#addr');
+ assert.notEqual(await validate(base2),leafFingerprint);
+ console.log('PASS trusted identity reused after ending and reopening sharing');
  assert.equal(await probe(base2,'state',old),403);
  await phone.goto(base2+'/#'+await admin.innerText('#pin'));
  await admin.click('.allow');
@@ -172,6 +323,11 @@ async function main(){
  await admin.click('#quit');await admin.click('#yes');
  for(let n=0;proc.exitCode==null && n<40;n++)await delay(100);
  assert.equal(proc.exitCode,0);console.log('PASS exit');
+ const report=fs.readFileSync(path.join(data,'logs','connection.log'),'utf8');
+ for(const field of ['电脑根证书响应 HTTP 200','iPhone 描述文件响应 HTTP 200','证书设置页响应 HTTP 200','手动标记扫码开始','握手未完成','浏览器报告','配对页响应 HTTP 200','主机允许连接','局域网监听结束'])assert.ok(report.includes(field),field);
+ for(const field of [url.split('#')[1],name,'私密内容','127.0.0.1','https://','X-Session','返回.bin'])assert.ok(!report.includes(field),'sensitive metadata leaked');
+ assert.ok(!report.includes(' '+pin+' '));
+ console.log('PASS sanitized local trace retained after shutdown');
 }
 main().catch(async e=>{console.error(e.message.slice(0,450));process.exitCode=1;
  for(const page of [admin,phone])if(page)console.log((await page.locator('body').innerText().catch(()=>'' )).slice(-280))

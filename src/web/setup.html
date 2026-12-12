@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>近传 · 首次设置</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f7f5;color:#173936;font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+main{max-width:620px;margin:auto;padding:20px 16px 44px}
+header{display:flex;align-items:center;gap:9px;color:#067b63;font-weight:700}
+svg{width:32px;height:32px;border-radius:10px;background:#067b63;padding:6px}
+h1{font-size:26px;letter-spacing:-.4px;line-height:1.3;margin:20px 0 6px}
+p{margin:6px 0 10px}header span{margin-left:auto;font-size:13px;font-weight:500}
+.intro,small{display:block;color:#536e68;font-size:14px}
+section,details{margin-top:16px;border-radius:18px;border:1px solid #dbe9e4;padding:18px;background:white}
+h2{font-size:18px;line-height:1.45;margin:0 0 12px;display:flex;align-items:center;gap:10px}
+i{font:600 14px/26px system-ui;text-align:center;color:#086c58;background:#daf4ea;width:26px;height:26px;border-radius:50%}
+a,button{display:block;width:100%;padding:12px;border:0;border-radius:12px;text-align:center;background:#037961;color:white;text-decoration:none;font:inherit;font-weight:650;margin:12px 0 10px;cursor:pointer}
+[hidden]{display:none!important}
+#switchBrowser{border:0;border-radius:0;padding:0;margin:10px 0 16px}
+#switchBrowser summary{color:#076b57}
+#switchBrowser p{margin:8px 0}
+textarea{display:block;width:100%;font:16px/1.4 -apple-system,sans-serif;resize:none;background:#f1f7f5;border:1px solid #cee4de;border-radius:10px;padding:10px;color:#154c42;word-break:break-all;user-select:text;-webkit-user-select:text}
+#copyNote{color:#075e50}
+.route{padding:10px 12px;border-radius:10px;background:#f1f7f5;color:#154c42;font-size:15px;line-height:1.6;margin:10px 0}
+.route small{margin-top:4px;color:#355f56}
+aside{border-radius:10px;background:#fff5e5;color:#724a16;font-size:14px;padding:10px 12px}
+b{color:#075e50}summary{font-weight:600;cursor:pointer}details p{font-size:15px;margin:14px 0 0}
+section>:last-child{margin-bottom:0}
+nav{display:flex;margin:18px 0 0;background:#e2ede9;border-radius:14px;padding:4px;gap:3px}
+nav button{flex:1;padding:10px 0;margin:0;background:transparent;color:#41605a;font-size:15px;border-radius:10px}
+nav button[aria-pressed=true]{background:white;color:#08654f;box-shadow:0 2px 5px #194f4020}
+button:focus-visible,a:focus-visible{outline:3px solid #219a80;outline-offset:2px}
+code{display:block;overflow-wrap:anywhere;background:#173936;color:#f6fffc;padding:12px;border-radius:10px;font:14px/1.6 Consolas,monospace}
+code+aside{margin-top:12px}main{overflow-wrap:anywhere}i{flex-shrink:0}
+</style></head>
+<body><main>
+<header><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"><path d="M3 8h18l-6-6M21 16H3l6 6"/></svg>近传 · LanBridge<span>首次设置</span></header>
+<h1>信任共享主机</h1>
+<p class="intro">选择正在使用的接收设备。每台设备对同一主机设置一次，换 Wi-Fi 或 IP 后仍可使用有效证书。请在可信的局域网中操作。</p>
+<nav aria-label="接收设备系统" hidden>
+<button aria-controls="ios" aria-pressed="true">iPhone</button>
+<button aria-controls="mac" aria-pressed="false">Mac</button>
+<button aria-controls="windows" aria-pressed="false">Windows</button>
+</nav>
+<noscript>请启用 JavaScript 来切换 iPhone、Mac 和 Windows 的设置说明。</noscript>
+<div id="ios">
+<section><h2><i>1</i>用 Safari 下载</h2>
+<p>首次下载请用 Safari，以后传文件可以用 Chrome。</p>
+<div id="direct"><a href="/LanBridge.mobileconfig">下载描述文件</a></div>
+<details id="switchBrowser"><summary>在 Chrome 或微信中打开？复制到 Safari</summary>
+<p>如果只看到「下载完成」(Download complete)，文件可能只存到了手机。请复制下方地址，保留 <b>http://</b>，用 Safari 直接下载。</p>
+<textarea id="profileUrl" rows="3" readonly aria-label="Safari 下载地址" spellcheck="false">__ADDRESS__</textarea>
+<button type="button" id="copyUrl" hidden>复制 Safari 下载地址</button>
+<small id="copyNote" role="status">在 Safari（蓝色指南针）长按地址栏，点「粘贴并前往」(Paste and Go)。无需更换默认浏览器。</small></details>
+<p>点「允许」(Allow)，看到「已下载描述文件」(Profile Downloaded) 后点「关闭」(Close)。</p>
+</section>
+<section><h2><i>2</i>核对指纹，再安装</h2>
+<p>请在下载后 <b>8 分钟内</b> 打开 iPhone 设置首页，点账号下方的「已下载描述文件」。</p>
+<div class="route">设置 → 已下载描述文件 → 更多详细信息 → 证书
+<small>Settings → Profile Downloaded → More Details → Certificate</small></div>
+<p>点开证书，对照<b>电脑管理页</b>，核对证书名称和完整的 SHA-256 指纹。逐组数字和字母都要相同。</p>
+<aside>此文件未签名（Not Signed），通过 HTTP 下载，有可能被替换。仅应包含一张根证书。若指纹不符、无法核对或还有 VPN、设备管理等其他配置，请勿安装。</aside>
+<p>核对通过后返回上一页，点右上角「安装」(Install)。按系统提示输入锁屏密码并确认。看到「描述文件已安装」(Profile Installed)，点「完成」(Done) 或蓝色对勾。</p>
+<small>近传网页不会要求你输入锁屏密码。</small></section>
+<section><h2><i>3</i>开启完全信任</h2>
+<p>安装后还要打开信任开关。进入「关于本机」并滑到最下方。</p>
+<div class="route">设置 → 通用 → 关于本机 → 证书信任设置
+<small>Settings → General → About → Certificate Trust Settings</small></div>
+<p>在「针对根证书启用完全信任」(Enable Full Trust for Root Certificates) 下，只打开刚核实的 <b>LanBridge Windows</b> 或 <b>LanBridge Mac</b> 对应开关，再点「继续」(Continue)。</p>
+<small>完全信任会影响整台 iPhone。只信任你自己管理的电脑。</small></section>
+<details><summary>找不到描述文件或信任开关？</summary>
+<p>只看到 Trust Store Version 和 Trust Asset Version 时，先到这里检查是否已经安装。</p>
+<div class="route">设置 → 通用 → VPN 与设备管理
+<small>Settings → General → VPN &amp; Device Management</small></div>
+<p>如果没有近传且账号下也没有待安装的描述文件，请用 Safari 重新下载。若页面已关闭，回电脑重开证书设置，按新地址访问。</p>
+<p>旧版带 IP 的证书可以保留。新版配对使用本机跨网络证书。需要停用时，在这里核对名称再移除对应描述文件。</p></details>
+</div>
+<div id="desktop" hidden>
+<section><h2><i>1</i>下载公开根证书</h2>
+<p>在要连接主机的电脑上下载 <b>LanBridge.cer</b>。文件只含一张公开根证书。</p>
+<a href="/LanBridge.cer" download="LanBridge.cer">下载证书 (.cer)</a>
+<small>只信任自己管理的主机。信任根证书也会影响其他使用系统证书的应用。</small></section>
+<div id="mac" hidden>
+<section><h2><i>2</i>在 Mac 上核对指纹</h2>
+<p>按 ⌘ + 空格，搜索「终端」(Terminal)。输入下面的命令，末尾加一个空格，将刚下载的 .cer 文件拖进终端，再按回车。</p>
+<code>shasum -a 256</code>
+<aside>HTTP 下载可能被替换。请将结果中的 64 位十六进制数字与<b>主机管理页</b>的根证书 SHA-256 逐组核对，可忽略空格和大小写。若不符或无法核对，请勿安装。</aside></section>
+<section><h2><i>3</i>添加到登录钥匙串</h2>
+<p>按 ⌘ + 空格，搜索「钥匙串访问」(Keychain Access)。选择「登录」钥匙串，将核对过的文件拖入窗口。也可从菜单导入。</p>
+<div class="route">文件 → 导入项目 → 目标钥匙串选「登录」
+<small>File → Import Items → Destination Keychain → login</small></div>
+<p>在「证书」(Certificates) 中搜索 LanBridge。双击名称与主机管理页一致的证书，展开「信任」。</p>
+<div class="route">信任 → 安全套接字层 (SSL) → 始终信任
+<small>Trust → Secure Sockets Layer (SSL) → Always Trust</small></div>
+<p>只更改 SSL 一项。关闭证书窗口，按系统提示确认更改。</p></section>
+<details><summary>以后如何取消 Mac 上的信任？</summary><p>在「钥匙串访问 → 登录 → 证书」中核对名称和指纹，删除本次导入的证书。若曾安装描述文件，请在「系统设置 → 通用 → 设备管理」查看对应项目。</p></details>
+</div>
+<div id="windows" hidden>
+<section><h2><i>2</i>在 Windows 上核对指纹</h2>
+<p>从开始菜单打开 PowerShell。输入下面的命令，末尾加一个空格，将刚下载的 .cer 文件拖进窗口，再按回车。</p>
+<code>Get-FileHash -Algorithm SHA256 -LiteralPath</code>
+<p>查看结果中的 Hash 值。若显示不全，请最大化窗口后重新运行。</p>
+<aside>HTTP 下载可能被替换。请将结果中的 64 位十六进制数字与<b>主机管理页</b>的根证书 SHA-256 逐组核对，可忽略空格和大小写。若不符或无法核对，请勿安装。</aside></section>
+<section><h2><i>3</i>为当前用户安装并信任</h2>
+<p>双击已核对的文件，检查「颁发给」(Issued to) 与主机管理页上的证书名称一致，点「安装证书」。</p>
+<div class="route">安装证书 → 当前用户 → 下一步
+<small>Install Certificate → Current User → Next</small></div>
+<p>选「将所有的证书都放入下列存储」(Place all certificates in the following store)，点「浏览」。</p>
+<div class="route">浏览 → 受信任的根证书颁发机构 → 确定
+<small>Browse → Trusted Root Certification Authorities → OK</small></div>
+<p>点「下一步 → 完成」(Next → Finish)。在安全警告中再次核对名称，确认无误后点「是」(Yes)。导入成功即完成信任。</p></section>
+<details><summary>以后如何取消 Windows 上的信任？</summary><p>按 Win + R 输入 certmgr.msc，打开「受信任的根证书颁发机构 → 证书」。仅删除核实过的这台主机的 LanBridge 证书。</p></details>
+</div></div>
+<section><h2><i>4</i>回到主机开启配对</h2>
+<p>在主机点「已完成信任，开启配对」。在接收设备扫描<b>新的配对二维码</b>或打开主机显示的 <b>https://</b> 地址并输入配对码。两端的 6 位核对码一致后，再在主机点「允许连接」。</p>
+<p>以后直接点「开启配对」。如果下载入口已过期，请在主机重开「首次设置」，使用新地址。</p>
+<small>若仍有证书警告，先暂停传输，完全退出并重开浏览器，核对主机、证书和当前配对地址。请勿跳过警告。</small></section>
+</main><script>__SCRIPT__</script></body></html>

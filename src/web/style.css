@@ -66,9 +66,25 @@ footer svg{width:16px!important;height:16px!important}
 #code,.digits,#pin{font-size:26px;font-weight:650;letter-spacing:6px;text-align:center;font-variant-numeric:tabular-nums}
 .digits{color:var(--green);display:block}
 #pin{font-size:20px;letter-spacing:3px}
-#qr{width:210px;height:210px;display:block;margin:12px auto;image-rendering:pixelated}
+#qr,#caQr{width:210px;height:210px;display:block;margin:12px auto;image-rendering:pixelated}
+#certificate,#cancelTrust{margin-top:9px;color:var(--green)}
+.certNote{font-size:13px;margin:10px 0 0}
+#caAddr{overflow-wrap:anywhere;line-height:1.5}
+#caStatus{background:var(--tint);padding:8px 12px;border-radius:10px;color:#145852}
+#caInfo{padding:14px 18px;border-radius:12px;background:var(--tint);color:#145852}
+#caInfo small,#caInfo code{display:block;margin-top:6px}
+#caInfo code{font-size:15px;line-height:1.65}
+#trustHelp ol{padding-left:22px;margin-bottom:4px;color:var(--ink)}
+#trustHelp details{padding:14px 0;font-size:14px;overflow-wrap:anywhere}
+#trustHelp summary{font-weight:600;color:var(--green)}
+#trustHelp .certWarning{font-size:13px;color:#81541f;margin:12px 0 18px}
+#trustHelp li code{display:inline;color:#075e50;font-size:14px;white-space:normal}
+#trustHelp .certNote{border-top:1px solid var(--line);padding-top:14px;margin:0}
+#trustHelp li{margin:10px 0;padding-left:3px}
 .address{background:#f3f7f6;padding:5px 6px 5px 10px;gap:0;border-radius:9px;font:14px "Segoe UI",sans-serif}
 .manual{margin:10px 0 16px;font-size:14px}
+#renewRow{margin:-6px 0 10px;gap:4px;font-size:13px;color:var(--soft);flex-wrap:wrap}
+#renew{color:var(--green);font-size:13px;padding:6px 0}
 details{border-top:1px solid var(--line);padding-top:14px;font-size:13px}
 summary{cursor:pointer}
 code{overflow-wrap:anywhere;font-size:13px}
@@ -92,6 +108,15 @@ dialog::backdrop{background:#15282566;backdrop-filter:blur(3px)}
 #offline{padding:12px 16px;background:#fff0d8;color:#884714;border-radius:12px;margin-top:18px}
 #invite:not([hidden])+#active{border-top:1px solid var(--line);margin-top:16px;padding-top:15px}
 #inviteToggle,.rename{color:var(--green)}
+#diagnosis{margin-top:12px}
+#diagnosis p{font-size:13px;margin:10px 0}
+#diagnosis summary,#copyLog{color:var(--green);font-weight:600}
+#mark{font-size:13px;padding:7px 10px}
+#recent{max-height:285px;overflow:auto;overscroll-behavior:contain}
+#diagnosis #logPath{font-size:12px;overflow-wrap:anywhere}
+#hint{background:var(--tint);border-radius:8px;padding:8px;color:#145852}
+#recent div{border-top:1px solid var(--line);padding:6px 0;color:var(--ink)}
+#recent small{font:12px/1.6 Consolas,monospace;display:block}
 .kick{color:#ad4537}
 .device,.request{display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--line);padding:11px 0}
 .device .info{line-height:1.35}

@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="version" content="__VERSION__">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>近传 · LanBridge</title>
 <link rel="icon" href="/icon.svg">
@@ -15,6 +16,7 @@
   <span id="role"></span><button class="plain" id="quit" hidden>退出程序</button>
 </div></header>
 <main class="wrap">
+<div id="boot" class="sheet center" role="status"><h2>正在打开近传</h2><p>如果画面一直停在这里，请确认浏览器允许 JavaScript，并用系统浏览器打开主机当前显示的完整 HTTPS 地址。</p></div>
 <div id="offline" hidden role="alert">与电脑的连接中断，正在重新连接…</div>
 <div id="message" hidden class="sheet center"><h2 id="notice"></h2><p id="detail"></p></div>
 <section id="join" hidden class="sheet center">
@@ -43,15 +45,34 @@
     <h2>连接你的设备</h2>
     <p>在同一局域网内扫码或打开链接，最多可同时接入 3 台设备。</p>
     <label for="net">本机网络</label><div class="netrow"><select id="net"></select><button id="refresh" class="soft" title="刷新网卡" aria-label="刷新网卡" data-i="refresh"></button></div>
-    <button class="primary full" id="on">开启配对</button>
+    <button class="primary full" id="on" disabled>开启配对</button>
+    <button class="soft full" id="certificate" disabled>首次设置 · 安装与信任证书</button>
+    <p class="certNote">支持 iPhone、Mac 和 Windows。接收设备对这台主机设置一次，换网络后仍可使用。</p>
+  </div>
+  <div id="enroll" hidden>
+    <div class="spread"><h2>设置跨网络证书</h2><span class="muted" id="caTime"></span></div>
+    <canvas id="caQr" width="360" height="360" aria-label="证书设置页二维码"></canvas>
+    <div class="spread address"><span id="caAddr"></span><button class="plain" title="复制设置地址" aria-label="复制设置地址" data-i="copy" id="copySetup"></button></div>
+    <p class="certNote">在要连接的设备上扫码或打开上方地址，保留 http:// 和端口。页面会自动选择系统，也可手动切换。</p>
+    <p class="certNote" id="caStatus" role="status"></p>
+    <button class="primary full" id="pairedTrust">已完成信任，开启配对</button>
+    <button class="plain full" id="cancelTrust">关闭证书下载</button>
   </div>
   <div id="invite" hidden>
     <div class="spread"><h2>扫码连接</h2><span class="muted" id="time"></span></div>
     <canvas width="360" height="360" id="qr" aria-label="连接二维码"></canvas>
     <div class="spread address"><span id="addr"></span><button class="plain" title="复制地址" aria-label="复制地址" data-i="copy" id="copy"></button></div>
     <div class="spread manual"><span>手动配对码</span><strong id="pin"></strong></div>
-    <details><summary>自签名证书 · 查看 SHA-256 指纹</summary><p>请与浏览器证书详情核对。指纹不符或无法确认时，请勿传输敏感文件。</p><code id="fp"></code></details>
+    <div class="spread" id="renewRow" hidden><span>还在等手机提示？</span><button class="plain" id="renew" title="保留当前二维码、地址和证书，倒计时重置为 5 分钟">重新计时 5 分钟</button></div>
+    <details><summary>服务器证书 · 查看 SHA-256 指纹</summary><p>这是 HTTPS 服务器证书，和安装时的根证书不同。完成信任后若仍有警告，请停止传输并检查 IP 和证书。</p><code id="fp"></code></details>
   </div>
+  <details id="diagnosis" hidden><summary>连接诊断日志</summary>
+    <p>扫码前点一次“标记扫码”，再用手机打开二维码。每条连接有独立编号，最新记录在上方。</p>
+    <div class="spread"><button id="mark" class="soft">标记扫码</button><button class="plain" id="copyLog">复制脱敏日志</button></div>
+    <p id="hint" role="status"></p>
+    <div id="recent"></div>
+    <p id="logPath"></p>
+  </details>
   <div id="active" hidden>
     <div class="spread"><h2 id="peer"></h2><button id="inviteToggle" class="plain" hidden>暂停配对</button></div>
     <div id="devices"></div>
@@ -60,12 +81,40 @@
   <button id="off" class="danger full" hidden>结束共享</button>
 </aside>
 <div class="right">
+  <section class="sheet" id="trustHelp" hidden>
+    <h2>在接收设备上安装并信任证书</h2>
+    <p>只需在连接这台主机的设备上操作。安装前，请将下载的证书与下方名称和完整指纹逐组核对。</p>
+    <div id="caInfo"><b id="caName"></b><small>根证书 SHA-256 · 有效至 <span id="caUntil"></span></small><code id="caFp"></code></div>
+    <p class="certWarning">HTTP 下载可能被替换。请只信任自己管理的主机，无法核对或指纹不符时不要安装。</p>
+    <details name="platform"><summary>iPhone · 安装描述文件</summary>
+      <ol>
+        <li>用 Safari 点「下载描述文件 → 允许」(Allow)。若扫码打开 Chrome 或微信，点「复制 Safari 下载地址」，在 Safari 粘贴并前往。</li>
+        <li>8 分钟内打开「设置 → 已下载描述文件 → 更多详细信息」(Settings → Profile Downloaded → More Details)。仅应包含一张根证书。点开证书，核对后点「安装」(Install)。</li>
+        <li>前往「设置 → 通用 → 关于本机 → 证书信任设置」(Settings → General → About → Certificate Trust Settings)，仅为上方证书开启完全信任。</li>
+      </ol>
+    </details>
+    <details name="platform"><summary>Mac · 在钥匙串中信任 SSL</summary>
+      <ol>
+        <li>在 Mac 打开设置地址，选择 Mac，下载 LanBridge.cer。打开「终端」(Terminal)，输入 <code>shasum -a 256</code>，加一个空格，拖入文件并回车。对照上方完整指纹。</li>
+        <li>打开「钥匙串访问」(Keychain Access)，将核对过的文件拖入「登录」(login) 钥匙串。在「证书」中找到与上方名称一致的项目并双击。</li>
+        <li>展开「信任」(Trust)，只将「安全套接字层 (SSL)」设为「始终信任」(Always Trust)。关闭证书窗口并确认更改。</li>
+      </ol>
+    </details>
+    <details name="platform"><summary>Windows · 为当前用户导入根证书</summary>
+      <ol>
+        <li>在另一台 Windows 电脑上打开设置地址，选择 Windows，下载 LanBridge.cer。在 PowerShell 输入 <code>Get-FileHash -Algorithm SHA256 -LiteralPath</code>，加一个空格，拖入文件并回车。对照上方完整指纹。</li>
+        <li>双击文件，核对名称，点「安装证书 → 当前用户」(Install Certificate → Current User)。选「将所有的证书都放入下列存储」(Place all certificates in the following store)。</li>
+        <li>浏览并选「受信任的根证书颁发机构」(Trusted Root Certification Authorities)，点「确定 → 下一步 → 完成」。再次核对名称后确认导入。</li>
+      </ol>
+    </details>
+    <p class="certNote">完成后点「已完成信任，开启配对」，使用新的 HTTPS 地址或配对二维码连接。下次可直接开启配对。</p>
+  </section>
   <section id="requests" class="sheet" hidden aria-live="polite">
     <h2>待确认的设备</h2>
     <p>核对设备上的 6 位数字后再允许连接。新设备可查看共享区已有的全部内容。</p>
     <div id="queue"></div>
   </section>
-  <section class="sheet send">
+  <section class="sheet send" id="sendPanel">
     <div class="spread"><h2>发送内容</h2><div class="tabs"><button id="files" aria-pressed="true">文件</button><button id="words" aria-pressed="false">文字</button></div></div>
     <button class="drop" id="drop">
       <span class="upload" data-i="upload"></span>

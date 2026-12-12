@@ -4,6 +4,7 @@
 /LanBridge*.zip
 /publish*/
 /.build/
+/logs/
 **/bin/
 **/obj/
 **/node_modules/

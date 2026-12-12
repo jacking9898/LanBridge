@@ -16,8 +16,7 @@
     <Nullable>enable</Nullable>
     <NuGetAudit>false</NuGetAudit>
     <EnableDefaultContentItems>false</EnableDefaultContentItems>
-    <Version>1.2.0</Version>
-    <Version Condition="'$(RuntimeIdentifier)' == 'win-x64'">1.2.1</Version>
+    <Version>1.3.2</Version>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="web/*" />

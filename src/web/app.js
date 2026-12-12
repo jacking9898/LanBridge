@@ -4,9 +4,13 @@ const show=(id,visible)=>$(id).hidden=!visible;
 const set=(id,str)=>$(id).textContent=str;
 const host=location.hostname==='127.0.0.1' && location.protocol==='http:';
 const fragment=location.hash.slice(1);
-history.replaceState(null,'','/');
-if(host && fragment) sessionStorage.setItem('key',fragment);
-let key=sessionStorage.getItem('key')||'', state, stopped=false, busy=false, current, timer, pollTimer;
+try{history.replaceState(null,'','/')}catch{}
+function saveKey(value){
+ try{if(value)sessionStorage.setItem('key',value);else sessionStorage.removeItem('key')}catch{}
+}
+function savedKey(){try{return sessionStorage.getItem('key')||''}catch{return ''}}
+if(host && fragment)saveKey(fragment);
+let key=host&&fragment?fragment:savedKey(), state, stopped=false, busy=false, current, timer, pollTimer;
 let lastQr='',lastList='',lastDevices='',lastQueue='',action=null,revision=0,failed=0;
 function deviceType(){
  const ua=navigator.userAgent;
@@ -37,15 +41,31 @@ function icon(k){
 document.querySelectorAll('[data-i]').forEach(el=>el.prepend(icon(el.dataset.i)));
 function toast(s){set('toast',s);show('toast',true);clearTimeout(timer);timer=setTimeout(()=>show('toast',false),4000)}
 function finish(title,description){
- stopped=true;clearTimeout(pollTimer);$('dialog').close();sessionStorage.removeItem('key');
+ stopped=true;clearTimeout(pollTimer);$('dialog').close();saveKey('');
  for(const id of ['workspace','join','offline','quit'])show(id,false);
  $('items').replaceChildren();$('text').value='';key='';state=null;set('notice',title);set('detail',description);show('message',true);
 }
+function pageTimings(){
+ try{
+  const t=performance.getEntriesByType('navigation')[0];
+  if(!t||!t.responseStart)return {};
+  const secure=t.secureConnectionStart||t.connectEnd;
+  const ms=[t.connectStart,secure-t.connectStart,t.connectEnd-secure,t.responseStart-t.requestStart,performance.now()-t.responseStart];
+  if(ms.every(n=>Number.isFinite(n)&&n>=0&&n<999999))return {'X-Page-Ms':ms.map(Math.round).join(',')};
+ }catch{}
+ return {};
+}
 async function api(op,value='',body=null){
  const headers={'X-Session':key,'X-Value':value,'X-Generation':state?.generation||''};
- if(op==='join')headers['X-Device']=deviceType();
+ if(op==='join'){
+  headers['X-Device']=deviceType();
+  if(/^\d{6}$/.test(fragment)&&!state)Object.assign(headers,initialTimings);
+ }
  if(op==='rename'){headers['X-Name']=encodeURIComponent(body);body=null}
- const res=await fetch('/api/'+op,{method:'POST',headers,body,signal:AbortSignal.timeout(10000)});
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),10000);
+ let res;
+ try{res=await fetch('/api/'+op,{method:'POST',headers,body,signal:controller.signal})}
+ finally{clearTimeout(timeout)}
  if(!res.ok){const err=new Error(await res.text()||'操作失败');err.status=res.status;throw err}
  return res.headers.get('content-type')?.includes('json')?res.json():null;
 }
@@ -65,9 +85,9 @@ function answer(ok){
 $('nickname').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)answer(true)};
 $('dialog').oncancel=e=>{e.preventDefault();answer(false)};
 $('no').onclick=()=>answer(false);$('yes').onclick=()=>answer(true);
-function qr(value){
+function qr(value,id='qr'){
  if(value===lastQr)return;
- lastQr=value;const data=makeCode(value),c=$('qr'),n=data.length;
+ lastQr=value;const data=makeCode(value),c=$(id),n=data.length;
  c.width=c.height=(n+8)*10;
  const ctx=c.getContext('2d');ctx.fillStyle='white';ctx.fillRect(0,0,c.width,c.height);
  ctx.fillStyle='#112f2b';data.forEach((row,y)=>row.forEach((v,x)=>{if(v)ctx.fillRect((x+4)*10,(y+4)*10,10,10)}));
@@ -158,16 +178,49 @@ function renderQueue(requests){
   $('queue').append(row);
  }
 }
+function diagnostics(s){
+ const log=$('recent'),data=JSON.stringify(s.recent);
+ show('diagnosis',!!(s.pin||s.recent.length));show('mark',!!s.pin);
+ set('logPath',s.logPath?'脱敏日志保存在 '+s.logPath:'本地文件写入失败，请复制上方日志。');
+ if(log.dataset.rows===data)return;
+ log.dataset.rows=data;log.replaceChildren();
+ for(const r of s.recent){
+  const line=make('div','',r.stage);
+  line.prepend(make('small','',r.time+(r.connection?'  #'+r.connection+'  '+r.ip:'  主机')));log.append(line)
+ }
+ const index=s.recent.findIndex(r=>r.stage==='手动标记扫码开始');
+ const rows=s.recent.slice(0,index<0?undefined:index);
+ const saw=t=>rows.some(r=>r.stage.startsWith(t));
+ set('hint',!s.address?'已停止监听。重新开启前仍可复制本轮记录。':
+  saw('已收到配对申请')?'已收到配对申请，请查看申请响应和主机确认结果。':
+  saw('配对页已加载')?'手机页面已启动，等待配对申请。':
+  saw('浏览器已请求')?'已收到网页请求，等待手机报告页面启动。':
+  saw('已建立 HTTPS')?'HTTPS 已建立，等待浏览器请求页面。':
+  saw('已连到主机')?'连接已到电脑，尚未看到成功的 HTTPS 握手。请查看手机证书提示。':
+  '还没看到新连接。若手机已超时，请检查当前地址、网络和防火墙。');
+}
 function render(s){
  if(s.waiting){show('join',true);show('pair',false);show('wait',true);set('verify',s.code);set('instructions',s.name+' · 等待主机确认，核对码为');return}
  show('join',false);show('workspace',true);
  const live=!!(s.connected||s.pin);
+ const ca=s.enrollment;
+ show('enroll',!!ca);show('trustHelp',!!ca);show('sendPanel',!ca);$('items').closest('section').hidden=!!ca;
+ if(ca){
+  set('caAddr',ca.url);set('caName',ca.name);set('caUntil',ca.validUntil);
+  set('caStatus',ca.response?ca.response+(ca.downloads?'。请在接收设备上确认安装和信任。':'。等待下载。'):ca.downloads?'已收到下载请求，请在接收设备上确认。':
+   ca.visits?'已收到设置页请求，等待下载。':'等待接收设备打开设置页…');
+  set('caFp',ca.fingerprint.match(/../g).join(' '));qr(ca.url,'caQr');
+  set('caTime',Math.floor(s.setupSeconds/60)+':'+String(s.setupSeconds%60).padStart(2,'0')+' 后关闭');
+ }
  set('status',s.connected?'已授权 '+s.devices.length+' / '+s.capacity:s.pin?'等待连接':'未开启');$('status').classList.toggle('live',live);
- show('setup',!live);show('invite',!!s.pin);show('active',s.connected);show('off',live||!!s.address);
+ if(ca)set('status','证书设置中');
+ show('setup',!live&&!ca);show('invite',!!s.pin);show('active',s.connected);show('off',live||!!s.address);
  set('off',!host?'断开本机':live?'结束共享':'关闭监听');
+ if(host&&!ca)diagnostics(s);else show('diagnosis',false);
  if(s.pin){
   set('addr',s.address);set('pin',s.pin);set('fp',s.fingerprint.match(/../g).join(' '));
   set('time',Math.floor(s.inviteSeconds/60)+':'+String(s.inviteSeconds%60).padStart(2,'0')+(s.connected?' 后换码':' 后过期'));
+  show('renewRow',!s.connected);
   qr(s.address+'/#'+s.pin);
  }
  renderDevices(s);renderQueue(s.requests||[]);
@@ -186,7 +239,7 @@ async function poll(){
  try{
   const s=await api('state');
   if(rid!==revision||stopped)return;
-  if(state?.generation && s.generation!==state.generation){
+  if(state?.generation && s.generation!==state.generation && !state.enrollment){
    current?.abort();$('text').value='';toast('共享已结束，临时内容已清空');
   }
   failed=0;state=s;show('offline',false);render(s);
@@ -205,13 +258,31 @@ async function networks(){
  try{
   const nets=await api('networks');
   $('net').replaceChildren(...nets.map(n=>new Option(n.name+' · '+n.ip,n.ip)));
-  $('on').disabled=!nets.length;
+  $('on').disabled=$('certificate').disabled=!nets.length;
   if(!nets.length)$('net').add(new Option('请连接 Wi-Fi 或有线局域网',''));
  }catch{toast('无法读取网卡，请刷新重试')}
 }
 $('refresh').onclick=networks;
-$('on').onclick=async()=>{$('on').disabled=true;await run('on',$('net').value);$('on').disabled=false};
+async function configure(op,ip){
+ const buttons=['certificate','on','pairedTrust','cancelTrust','refresh','net'].map($);
+ buttons.forEach(b=>b.disabled=true);
+ try{
+  await run(op,ip);
+ }finally{buttons.forEach(b=>b.disabled=false)}
+}
+$('on').onclick=()=>configure('on',$('net').value);
+$('certificate').onclick=()=>configure('certificate',$('net').value);
+$('cancelTrust').onclick=()=>configure('off');
+$('pairedTrust').onclick=()=>configure('trust',state.enrollment.ip);
 $('copy').onclick=()=>copy(state.address);
+$('copySetup').onclick=()=>copy(state.enrollment.url);
+$('mark').onclick=async()=>{if(await run('mark'))toast('已标记，现在请用手机扫码')};
+$('copyLog').onclick=()=>copy(state.recent.slice().reverse().map(r=>r.time+' #'+r.connection+' '+r.stage).join('\n'));
+$('renew').onclick=async()=>{
+ $('renew').disabled=true;
+ try{if(await run('renew',state.pin))toast('已重新计时 5 分钟，手机可以继续打开原链接')}
+ finally{$('renew').disabled=false}
+};
 $('inviteToggle').onclick=()=>run(state.pin?'pause':'invite');
 $('off').onclick=()=>ask(host?'结束共享？':'断开本机？',host||state.devices.length===1?'将断开所有连接并清空共享区，请先保存需要的内容。':'你上传的内容会被移除，其他设备仍可继续传输。',host?'结束共享':'断开',async ok=>{
  if(ok){
@@ -223,14 +294,15 @@ $('off').onclick=()=>ask(host?'结束共享？':'断开本机？',host||state.de
 $('quit').onclick=()=>ask('退出近传？','将关闭程序并清空临时内容。','退出程序',async ok=>{
  if(ok)try{await api('quit');finish('已退出近传','现在可以关闭本页面。')}catch{toast('请从系统托盘或菜单栏退出近传')}
 });
-$('pair').onsubmit=async e=>{
- e.preventDefault();const btn=$('pair').querySelector('button');btn.disabled=true;
+async function join(){
+ const btn=$('pair').querySelector('button');if(btn.disabled)return;btn.disabled=true;
  try{
   const r=await api('join',$('code').value);
-  key=r.token;sessionStorage.setItem('key',key);await poll()
+  key=r.token;saveKey(key);await poll()
  }catch(error){toast(error.status?error.message:'连接失败，请重试')}
  finally{btn.disabled=false}
-};
+}
+$('pair').onsubmit=e=>{e.preventDefault();join()};
 function mode(file){
  show('drop',file);show('editor',!file);
  $('files').setAttribute('aria-pressed',file);$('words').setAttribute('aria-pressed',!file);
@@ -276,7 +348,9 @@ $('picker').onchange=e=>{send(Array.from(e.target.files));e.target.value=''};
 document.ondragover=e=>{e.preventDefault();if(!$('drop').disabled)$('drop').classList.add('drag')};
 document.ondragleave=()=>$('drop').classList.remove('drag');
 document.ondrop=e=>{e.preventDefault();$('drop').classList.remove('drag');if(!$('dialog').open)send(Array.from(e.dataTransfer.files))};
-set('role',host?'本机管理':'浏览器端');
+const initialTimings=host?{}:pageTimings();
+set('role',host?'本机管理 · '+document.querySelector('meta[name="version"]').content:'浏览器端');
+show('boot',false);
 if(host){
  show('quit',true);
  if(!key)finish('需要本机管理地址','请从 Windows 系统托盘或 Mac 菜单栏的近传重新打开管理页。');
@@ -287,6 +361,9 @@ if(host){
   if(!key && /^#\d{6}$/.test(location.hash))location.reload();
  });
  if(/^\d{6}$/.test(fragment)){
-  key='';sessionStorage.removeItem('key');$('code').value=fragment;show('join',true);$('pair').requestSubmit();
- }else if(key)poll();else show('join',true);
+  key='';saveKey('');$('code').value=fragment;show('join',true);join();
+ }else if(key)poll();else {
+  show('join',true);
+  fetch('/ready',{method:'POST',headers:initialTimings}).catch(()=>{});
+ }
 }

@@ -5,7 +5,7 @@ using System.Windows.Forms;
 
 internal static class WindowsTray
 {
-    public static void Run(bool testing, bool silent)
+    public static void Run(bool testing, bool silent,string? setupIp)
     {
         // Reopening the EXE asks the current session to launch its management
         // page. The named event never contains a management address or token.
@@ -17,7 +17,7 @@ internal static class WindowsTray
         }
 
         var bridge=new Bridge(testing);
-        string url=bridge.Start().GetAwaiter().GetResult();
+        string url=bridge.Start(setupIp).GetAwaiter().GetResult();
         var shutdown=bridge.WaitForExit();
         try {
             // Start the host before Windows Forms installs its UI synchronization context.
