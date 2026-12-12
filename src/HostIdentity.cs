@@ -114,6 +114,16 @@ static class HostIdentity
         } finally {CryptographicOperations.ZeroMemory(pfx);}
     }
 
+    // An unreadable or invalid identity must never trigger a new CA or a fallback.
+    static byte[]? ReadIdentity(string path,bool testing)
+    {
+        byte[] sealedData;
+        try { sealedData=File.ReadAllBytes(path); }
+        catch(FileNotFoundException) { return null; }
+        catch(DirectoryNotFoundException) { return null; }
+        return Protect(sealedData,false,testing);
+    }
+
     public static LocalIdentity Load(IPAddress ip,bool testing)
     {
         // Do not rely on a browser treating name constraints on a trust anchor as mandatory.
@@ -121,11 +131,16 @@ static class HostIdentity
         if(ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork ||
             !(testing?IPAddress.IsLoopback(ip):lan))throw new CryptographicException("Unsupported address");
         var path=Store(testing);
-        var existing=File.Exists(path);
-        var bytes=existing?Protect(File.ReadAllBytes(path),false,testing):Create(testing);
+        var bytes=ReadIdentity(path,testing);
+        bool save=bytes==null;
+        // Only consult the old, potentially virtualized store on first use.
+        // Verify the chain below before publishing the encrypted copy. Keep the original.
+        if(save && OperatingSystem.IsWindows())
+            bytes=ReadIdentity(Path.Combine(LocalIdentity.LegacyWindowsDirectory(testing),FileName),testing);
+        bytes??=Create(testing);
         try {
             var identity=Issue(bytes,ip,testing);
-            if(!existing) {
+            if(save) {
                 try {
                     var sealedData=Protect(bytes,true,testing);
                     var options=new FileStreamOptions {Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};

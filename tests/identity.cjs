@@ -1,4 +1,4 @@
-// Windows: node tests/identity.cjs <1.3.1 exe> [1.2.5 exe]. All state is disposable and loopback-only.
+// Windows: node tests/identity.cjs <1.3.4 exe> [1.2.5 exe] [1.3.2 exe]. All state is disposable and loopback-only.
 const {spawn}=require('node:child_process'),path=require('node:path'),assert=require('node:assert/strict');
 const fs=require('node:fs'),https=require('node:https'),crypto=require('node:crypto'),os=require('node:os');
 const exe=path.resolve(process.argv[2]),old=process.argv[3]&&path.resolve(process.argv[3]);
@@ -53,12 +53,41 @@ async function verify(api,op,ip,ca,other){
 }
 (async()=>{
  let legacy,root,oldBytes;
+ const previous=process.argv[4]&&path.resolve(process.argv[4]);
+ const file='host-authority-v1.bin';
+ const prior=path.join(tmp,'LanBridge','identity',file);
+ const stable=path.join(tmp,'.lanbridge','identity',file);
  const oldFile=path.join(tmp,"LanBridge","identity",one+".identity");
  if(old)await run(old,async api=>{
   legacy=await enroll(api);
   await verify(api,'on',one,legacy);
   oldBytes=fs.readFileSync(oldFile);
  });
+ if(previous){
+  // Simulate two launch contexts that see different AppData stores.
+  let first;
+  await run(previous,async api=>{first=await enroll(api)});
+  const original=fs.readFileSync(prior);
+  assert.ok(!fs.existsSync(stable));
+  await run(exe,async api=>{await verify(api,'on',one,first)});
+  assert.deepEqual(fs.readFileSync(prior),original);
+  const saved=fs.readFileSync(stable);
+  fs.renameSync(prior,prior+'.first');
+  let second;
+  await run(previous,async api=>{second=await enroll(api)});
+  assert.notEqual(second,first);
+  await run(exe,async api=>{
+   assert.equal(await enroll(api),first);
+   await verify(api,'trust',one,first,second);
+  });
+  assert.deepEqual(fs.readFileSync(stable),saved);
+  const damaged=Buffer.from('invalid test identity');
+  fs.writeFileSync(stable,damaged);
+  await run(exe,async api=>{await assert.rejects(api('on'),/^Error: on /)});
+  assert.deepEqual(fs.readFileSync(stable),damaged);
+  fs.writeFileSync(stable,saved);
+  console.log('PASS migration from 1.3.2, original preserved, alternate legacy CA ignored, damaged identity rejected');
+ }
  await run(exe,async api=>{
   root=await enroll(api);
   await verify(api,'on',one,root,legacy);
