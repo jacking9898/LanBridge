@@ -1,0 +1,19 @@
+# Publish self-contained binaries as release assets.
+/LanBridge.exe
+/LanBridge.app/
+/LanBridge*.zip
+/publish*/
+/.build/
+**/bin/
+**/obj/
+**/node_modules/
+**/__pycache__/
+/tests/tmp/
+/tests/*.png
+/tests/package-lock.json
+.DS_Store
+.vs/
+*.user
+*.pfx
+*.key
+.env

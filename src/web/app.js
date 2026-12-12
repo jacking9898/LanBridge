@@ -1,0 +1,292 @@
+'use strict';
+const $=id=>document.getElementById(id);
+const show=(id,visible)=>$(id).hidden=!visible;
+const set=(id,str)=>$(id).textContent=str;
+const host=location.hostname==='127.0.0.1' && location.protocol==='http:';
+const fragment=location.hash.slice(1);
+history.replaceState(null,'','/');
+if(host && fragment) sessionStorage.setItem('key',fragment);
+let key=sessionStorage.getItem('key')||'', state, stopped=false, busy=false, current, timer, pollTimer;
+let lastQr='',lastList='',lastDevices='',lastQueue='',action=null,revision=0,failed=0;
+function deviceType(){
+ const ua=navigator.userAgent;
+ if(/iPad/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1))return 'iPad';
+ if(/iPhone|iPod/.test(ua))return 'iPhone';
+ if(/Android/.test(ua))return /Mobile/.test(ua)?'Android':'AndroidTablet';
+ if(/Windows/.test(ua))return 'Windows';
+ if(/Macintosh/.test(ua))return 'Mac';
+ return /Linux/.test(ua)?'Linux':'Other';
+}
+const paths={
+ upload:'M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4',
+ tray:'M2 13 6 4h12l4 9v6q0 2-2 2H4q-2 0-2-2Zm0 0h6l2 3h4l2-3h6',
+ copy:'M10 8h10q1 0 1 1v11q0 1-1 1H10q-1 0-1-1V9q0-1 1-1Zm5-4V3H3v12h2',
+ refresh:'M20 10A8 8 0 1 0 19 16M20 4v6h-6',
+ lock:'M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2Zm1 0V7a5 5 0 0 1 10 0v3m-5 5v2',
+ link:'M9 15 15 9M6 13l-1 1a4 4 0 1 0 6 6l3-3a4 4 0 0 0 0-6m4 0 1-1a4 4 0 1 0-6-6l-3 3a4 4 0 0 0 0 6',
+ file:'M5 3h9l5 5v13H5Zm9 0v6h5M9 13h6m-6 4h4',
+ note:'M3 4h18v13H9l-6 4Zm5 5h8m-8 4h5',
+ remove:'M5 5l14 14M5 19 19 5',
+ download:'M12 3v13m-5-5 5 5 5-5M3 16v5h18v-5'
+};
+function icon(k){
+ const el=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ for(const [a,v] of Object.entries({viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':1.8,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'}))el.setAttribute(a,v);
+ const p=document.createElementNS(el.namespaceURI,'path');p.setAttribute('d',paths[k]);el.append(p);return el;
+}
+document.querySelectorAll('[data-i]').forEach(el=>el.prepend(icon(el.dataset.i)));
+function toast(s){set('toast',s);show('toast',true);clearTimeout(timer);timer=setTimeout(()=>show('toast',false),4000)}
+function finish(title,description){
+ stopped=true;clearTimeout(pollTimer);$('dialog').close();sessionStorage.removeItem('key');
+ for(const id of ['workspace','join','offline','quit'])show(id,false);
+ $('items').replaceChildren();$('text').value='';key='';state=null;set('notice',title);set('detail',description);show('message',true);
+}
+async function api(op,value='',body=null){
+ const headers={'X-Session':key,'X-Value':value,'X-Generation':state?.generation||''};
+ if(op==='join')headers['X-Device']=deviceType();
+ if(op==='rename'){headers['X-Name']=encodeURIComponent(body);body=null}
+ const res=await fetch('/api/'+op,{method:'POST',headers,body,signal:AbortSignal.timeout(10000)});
+ if(!res.ok){const err=new Error(await res.text()||'操作失败');err.status=res.status;throw err}
+ return res.headers.get('content-type')?.includes('json')?res.json():null;
+}
+async function run(op,val,body){
+ try{await api(op,val,body);await poll();return true}
+ catch(e){toast(e.status?e.message:'连接失败，请重试');return false}
+}
+function ask(title,desc,label,fn,nickname){
+ if($('dialog').open)return;
+ set('question',title);set('explain',desc);set('yes',label);set('no','取消');
+ show('nickname',!!nickname);$('nickname').value=nickname||'';action=fn;$('dialog').showModal();
+ if(nickname){$('nickname').focus();$('nickname').select()}else $('no').focus();
+}
+function answer(ok){
+ const cb=action;action=null;$('dialog').close();cb?.(ok,$('nickname').value.trim())
+}
+$('nickname').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)answer(true)};
+$('dialog').oncancel=e=>{e.preventDefault();answer(false)};
+$('no').onclick=()=>answer(false);$('yes').onclick=()=>answer(true);
+function qr(value){
+ if(value===lastQr)return;
+ lastQr=value;const data=makeCode(value),c=$('qr'),n=data.length;
+ c.width=c.height=(n+8)*10;
+ const ctx=c.getContext('2d');ctx.fillStyle='white';ctx.fillRect(0,0,c.width,c.height);
+ ctx.fillStyle='#112f2b';data.forEach((row,y)=>row.forEach((v,x)=>{if(v)ctx.fillRect((x+4)*10,(y+4)*10,10,10)}));
+}
+function size(n){
+ let u=0;while(n>=1024&&u<3){n/=1024;u++}
+ return Number(n.toFixed(1))+' '+['B','KB','MB','GB'][u];
+}
+async function copy(s){
+ try{await navigator.clipboard.writeText(s);toast('已复制')}
+ catch{window.prompt('请手动复制',s)}
+}
+function download(i){
+ const form=document.createElement('form');form.method='POST';form.action='/api/download';
+ for(const [name,value] of Object.entries({id:i.id,session:key})){
+  const f=document.createElement('input');f.type='hidden';f.name=name;f.value=value;form.append(f);
+ }
+ document.body.append(form);form.submit();form.remove();
+}
+function make(tag,cls,label){
+ const e=document.createElement(tag);e.className=cls;if(label)e.textContent=label;return e
+}
+function list(items){
+ const ids=items.map(i=>JSON.stringify([i.id,i.sender])).join(',');
+ if(ids===lastList)return;
+ lastList=ids;set('count',items.length);show('empty',!items.length);$('items').replaceChildren();
+ for(const i of items){
+  const row=make('div','row'),info=make('div','info'),type=make('span','filetype'+(i.text?' note':''));
+  type.append(icon(i.text?'note':'file'));
+  info.append(make('b','',i.text||i.name),make('small','',(i.mine?'我发送的':i.sender)+' · '+size(i.size)));
+  const save=make('button','soft',i.text?'复制':'下载');save.prepend(icon(i.text?'copy':'download'));
+  save.onclick=()=>i.text?copy(i.text):download(i);
+  row.append(type,info,save);
+  if(host||i.mine){
+   const remove=make('button','plain');remove.title='移除';remove.setAttribute('aria-label','移除');remove.append(icon('remove'));
+   remove.onclick=()=>ask('从共享区移除？','所有设备将无法再获取这条内容。已下载的副本会保留。','移除',ok=>ok&&run('remove',i.id));
+   row.append(remove)
+  }
+  $('items').append(row);
+ }
+}
+function controls(){
+ const enabled=!!(state?.pin||state?.connected);
+ $('drop').disabled=$('sendText').disabled=busy||!enabled;
+ $('text').disabled=!enabled;
+ set('dropTitle',enabled?'选择或拖放文件':'先开启配对');
+ set('dropNote',enabled?'支持多选，单个文件最大 4 GB':'开启后即可添加文件，等待对方连接');
+}
+function deviceInfo(d){
+ const info=make('div','info');
+ info.append(make('b','',d.name+(d.mine?'（本机）':'')));
+ if(d.ip)info.append(make('small','',d.ip));
+ return info;
+}
+function renderDevices(s){
+ const id=JSON.stringify(s.devices);
+ if(id===lastDevices)return;
+ lastDevices=id;$('devices').replaceChildren();
+ for(const d of s.devices){
+  const row=make('div','device');
+  row.append(deviceInfo(d));
+  if(host||d.mine){
+   const rename=make('button','plain rename','改名');
+   rename.onclick=()=>ask('修改设备名称','所有已授权设备都能看到这个名称。','保存',
+    (ok,name)=>{if(ok&&name!==d.name)name?run('rename',d.id||'',name):toast('名称不能为空')},d.name);
+   row.append(rename);
+  }
+  if(host){
+   const drop=make('button','plain kick','断开');
+   drop.onclick=()=>ask('断开 '+d.name+'？',s.devices.length===1?'这是最后一台设备，断开后会清空共享区。':'这台设备发出的内容将被移除，其他设备仍可继续传输。','断开',ok=>ok&&run('kick',d.id));
+   row.append(drop);
+  }
+  $('devices').append(row);
+ }
+}
+function renderQueue(requests){
+ const ids=requests.map(r=>r.id).join(',');
+ if(ids===lastQueue)return;
+ lastQueue=ids;show('requests',!!ids);$('queue').replaceChildren();
+ for(const r of requests){
+  const row=make('div','request'),allow=make('button','primary allow','允许连接'),deny=make('button','soft reject','拒绝');
+  row.append(deviceInfo(r),make('b','verifyCode',r.code),deny,allow);
+  async function decide(op){
+   allow.disabled=deny.disabled=true;
+   if(!await run(op,r.id))allow.disabled=deny.disabled=false;
+  }
+  allow.onclick=()=>decide('allow');deny.onclick=()=>decide('reject');
+  $('queue').append(row);
+ }
+}
+function render(s){
+ if(s.waiting){show('join',true);show('pair',false);show('wait',true);set('verify',s.code);set('instructions',s.name+' · 等待主机确认，核对码为');return}
+ show('join',false);show('workspace',true);
+ const live=!!(s.connected||s.pin);
+ set('status',s.connected?'已授权 '+s.devices.length+' / '+s.capacity:s.pin?'等待连接':'未开启');$('status').classList.toggle('live',live);
+ show('setup',!live);show('invite',!!s.pin);show('active',s.connected);show('off',live||!!s.address);
+ set('off',!host?'断开本机':live?'结束共享':'关闭监听');
+ if(s.pin){
+  set('addr',s.address);set('pin',s.pin);set('fp',s.fingerprint.match(/../g).join(' '));
+  set('time',Math.floor(s.inviteSeconds/60)+':'+String(s.inviteSeconds%60).padStart(2,'0')+(s.connected?' 后换码':' 后过期'));
+  qr(s.address+'/#'+s.pin);
+ }
+ renderDevices(s);renderQueue(s.requests||[]);
+ if(s.connected){
+  const full=s.devices.length>=s.capacity;
+  set('peer',host?'已授权设备':'已连接主机');
+  show('inviteToggle',host&&!full);
+  set('inviteToggle',s.pin?'暂停配对':'添加设备');
+  set('expiry',(full&&host?'名额已满，断开一台可继续扫码。':'')+'无收发时约 '+Math.ceil(s.seconds/60)+' 分钟后清空。');
+ }
+ controls();list(s.items);
+}
+async function poll(){
+ if(stopped||!key)return;
+ const rid=++revision;clearTimeout(pollTimer);
+ try{
+  const s=await api('state');
+  if(rid!==revision||stopped)return;
+  if(state?.generation && s.generation!==state.generation){
+   current?.abort();$('text').value='';toast('共享已结束，临时内容已清空');
+  }
+  failed=0;state=s;show('offline',false);render(s);
+ }catch(e){
+  if(rid!==revision||stopped)return;
+  if(e.status===403){finish('连接已结束',host?'请从 Mac 菜单栏的近传重新打开管理页，或使用控制台中的完整地址。':'请重新扫描电脑上的二维码或刷新后输入配对码。');return}
+  if(++failed>=3){
+   list([]);$('text').value='';lastList='';show('workspace',false);show('join',false);$('dialog').close();action=null;
+   if(!host)set('offline','共享已结束或网络中断。如电脑已结束共享，请关闭此页或重新扫码。');
+  }
+  show('offline',true);console.warn(e.message);
+ }
+ if(!stopped&&rid===revision)pollTimer=setTimeout(poll,failed>=3?8000:state?.connected?1600:1100);
+}
+async function networks(){
+ try{
+  const nets=await api('networks');
+  $('net').replaceChildren(...nets.map(n=>new Option(n.name+' · '+n.ip,n.ip)));
+  $('on').disabled=!nets.length;
+  if(!nets.length)$('net').add(new Option('请连接 Wi-Fi 或有线局域网',''));
+ }catch{toast('无法读取网卡，请刷新重试')}
+}
+$('refresh').onclick=networks;
+$('on').onclick=async()=>{$('on').disabled=true;await run('on',$('net').value);$('on').disabled=false};
+$('copy').onclick=()=>copy(state.address);
+$('inviteToggle').onclick=()=>run(state.pin?'pause':'invite');
+$('off').onclick=()=>ask(host?'结束共享？':'断开本机？',host||state.devices.length===1?'将断开所有连接并清空共享区，请先保存需要的内容。':'你上传的内容会被移除，其他设备仍可继续传输。',host?'结束共享':'断开',async ok=>{
+ if(ok){
+  if(host)await run('off');
+  else if(await api('leave').then(()=>true).catch(()=>false))finish('已断开连接','如需再次传输，请重新扫码。');
+  else toast('未能联系电脑，请在电脑上结束共享');
+ }
+});
+$('quit').onclick=()=>ask('退出近传？','将关闭程序并清空临时内容。','退出程序',async ok=>{
+ if(ok)try{await api('quit');finish('已退出近传','现在可以关闭本页面。')}catch{toast('请从菜单栏退出近传或关闭控制台')}
+});
+$('pair').onsubmit=async e=>{
+ e.preventDefault();const btn=$('pair').querySelector('button');btn.disabled=true;
+ try{
+  const r=await api('join',$('code').value);
+  key=r.token;sessionStorage.setItem('key',key);await poll()
+ }catch(error){toast(error.status?error.message:'连接失败，请重试')}
+ finally{btn.disabled=false}
+};
+function mode(file){
+ show('drop',file);show('editor',!file);
+ $('files').setAttribute('aria-pressed',file);$('words').setAttribute('aria-pressed',!file);
+}
+$('files').onclick=()=>mode(true);$('words').onclick=()=>mode(false);
+$('sendText').onclick=async()=>{
+ const t=$('text').value;
+ if(!t.trim())return toast('请输入文字');
+ if(new Blob([t]).size>16384)return toast('文字不能超过 16 KB');
+ busy=true;controls();
+ if(await run('text','',t)){$('text').value='';toast('文字已加入共享区')}
+ busy=false;controls();
+};
+function upload(file,index,gen){
+ return new Promise((resolve,reject)=>{
+  if(file.size>4*1024**3)return reject(new Error('单个文件不能超过 4 GB'));
+  const xhr=current=new XMLHttpRequest();xhr.open('POST','/api/send');
+  xhr.setRequestHeader('X-Session',key);xhr.setRequestHeader('X-Generation',gen);
+  xhr.setRequestHeader('X-Value',encodeURIComponent(file.name));
+  $('progress').querySelector('progress').value=0;set('filename',index+' '+file.name);
+  xhr.upload.onprogress=e=>{
+   const n=Math.round(100*e.loaded/(e.total||1));$('progress').querySelector('progress').value=n;
+   set('filename',index+' · '+n+'%  '+file.name);
+  };
+  xhr.onload=()=>xhr.status===200?resolve():reject(new Error(xhr.responseText||'传输失败'));
+  xhr.onerror=()=>reject(new Error('网络连接中断'));xhr.onabort=()=>reject(new Error('已取消后续传输'));
+  xhr.send(file);
+ })
+}
+async function send(files){
+ if(busy||$('drop').disabled||!files.length)return;
+ const gen=state.generation;busy=true;controls();show('progress',true);
+ let n=0;
+ try{
+  for(const f of files){await upload(f,(n+1)+'/'+files.length,gen);n++}
+  toast(n+' 个文件已加入共享区');
+ }catch(e){toast((n?'已发送 '+n+' 个。':'')+e.message)}
+ finally{current=null;busy=false;show('progress',false);controls();poll()}
+}
+$('cancel').onclick=()=>current?.abort();
+$('drop').onclick=()=>$('picker').click();
+$('picker').onchange=e=>{send(Array.from(e.target.files));e.target.value=''};
+document.ondragover=e=>{e.preventDefault();if(!$('drop').disabled)$('drop').classList.add('drag')};
+document.ondragleave=()=>$('drop').classList.remove('drag');
+document.ondrop=e=>{e.preventDefault();$('drop').classList.remove('drag');if(!$('dialog').open)send(Array.from(e.dataTransfer.files))};
+set('role',host?'本机管理':'浏览器端');
+if(host){
+ show('quit',true);
+ if(!key)finish('需要本机管理地址','请从 Mac 菜单栏的近传打开管理页，或使用控制台中的完整地址。');
+ else{networks();poll()}
+}else{
+ $('role').classList.add('guest');
+ window.addEventListener('hashchange',()=>{
+  if(!key && /^#\d{6}$/.test(location.hash))location.reload();
+ });
+ if(/^\d{6}$/.test(fragment)){
+  key='';sessionStorage.removeItem('key');$('code').value=fragment;show('join',true);$('pair').requestSubmit();
+ }else if(key)poll();else show('join',true);
+}
