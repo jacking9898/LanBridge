@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(super) struct Session {
+    pub(super) local_certificate: Option<String>,
     pub secret: Option<p256::SecretKey>,
     pub(super) generation: String,
     opened: HashMap<String, (Envelope, String, Rc<Content>)>,
@@ -17,6 +18,13 @@ pub(super) struct Session {
 impl Api {
     pub(super) fn unlock(&self, mut state: Value) -> Result<Value> {
         if state["waiting"] == true {
+            state["localCertificate"] = json!(
+                self.keys
+                    .borrow()
+                    .local_certificate
+                    .as_deref()
+                    .map(|s| &s[..12])
+            );
             return Ok(state);
         }
         ensure!(

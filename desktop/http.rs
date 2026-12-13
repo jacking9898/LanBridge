@@ -256,10 +256,8 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                 }
                 return Ok(().into_response());
             }
-            "allow" | "reject" => {
-                server
-                    .decide_pairing(value, op == "allow")
-                    .map_err(|_| DENY)?;
+            "allow" | "reverify" | "reject" => {
+                server.decide_pairing(value, op).map_err(conflicting)?;
                 return Ok(().into_response());
             }
             "networks" => return Ok(Json(lan::networks(server.test)).into_response()),
@@ -286,6 +284,14 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
     } else {
         None
     };
+    let proof = if !ep.host && op == "prove" {
+        let bytes = to_bytes(stream.take().unwrap(), 16 << 10)
+            .await
+            .map_err(|_| BAD)?;
+        Some(serde_json::from_slice::<crate::trust::Proof>(&bytes).map_err(|_| BAD)?)
+    } else {
+        None
+    };
     let (lease, cancel) = {
         let mut r = server.room.lock().unwrap();
         r.tick();
@@ -294,6 +300,12 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                 || r.session.as_ref().is_none_or(|s| s.address != ep.origin))
         {
             return Err(DENY);
+        }
+        if let Some(proof) = proof {
+            r.prove(ip, token, &proof).map_err(conflicting)?;
+            drop(r);
+            server.refresh_desktop();
+            return Ok(().into_response());
         }
         if !ep.host && op == "join" {
             r.record("已收到配对申请");
@@ -306,6 +318,9 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                 decode(encoded).unwrap_or_default()
             };
             let desktop = h("x-lanbridge-desktop") == "1";
+            if desktop && h("x-lanbridge-proof") != "1" {
+                return Err(conflicting("请将两台电脑都升级到 alpha.15 或更高版本"));
+            }
             let device_hint = if desktop {
                 // UTF-8, percent-encoded, at most 255 Unicode scalar values.
                 let raw = h("x-lanbridge-computer");

@@ -14,6 +14,7 @@ mod seal;
 mod server;
 mod storage;
 mod theme;
+mod trust;
 mod ui;
 mod vault;
 fn main() -> anyhow::Result<()> {

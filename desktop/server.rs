@@ -92,6 +92,19 @@ impl Server {
         });
         Ok((server, address))
     }
+    pub fn load_identity(&self, addr: Ipv4Addr) -> Result<identity::Identity> {
+        let mut session = self
+            .unlock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("授权状态不可用，请重启近传"))?;
+        ensure!(!self.exit.is_cancelled(), "近传已退出");
+        let result = identity::load(addr, self.test, &mut session);
+        if self.exit.is_cancelled() {
+            session.clear();
+            anyhow::bail!("近传已退出")
+        }
+        result
+    }
     pub fn refresh_desktop(&self) {
         if let Some(ctx) = self.desktop.get() {
             ctx.request_repaint();
@@ -100,11 +113,15 @@ impl Server {
 
     // Only the local window and the authenticated host API can decide a request.
     // This path stays available while the transfer worker is busy.
-    pub fn decide_pairing(&self, id: &str, allow: bool) -> Result<(), &'static str> {
+    pub fn decide_pairing(&self, id: &str, op: &str) -> Result<(), &'static str> {
+        if !matches!(op, "allow" | "reverify" | "reject") {
+            return Err("操作无效");
+        }
+        let allow = op != "reject";
         let (desktop_ip, lookup_ip) = {
             let mut r = self.room.lock().unwrap();
             r.tick();
-            r.action("host", if allow { "allow" } else { "reject" }, id, "", "")?;
+            r.action("host", op, id, "", "")?;
             (r.desktop_ip(id), r.lookup_ip(id))
         };
         self.refresh_desktop();
@@ -152,7 +169,6 @@ impl Server {
             .find(|n| resume.map_or_else(|| n.ip.to_string() == ip, |saved| n.ip == saved))
             .context("找不到网卡，请刷新")?;
         let addr = net.ip;
-        let test = self.test;
         let setup = op == "certificate";
         {
             let r = self.room.lock().unwrap();
@@ -168,20 +184,8 @@ impl Server {
         }
         // Keychain and local authentication can block while macOS prompts the user.
         // Never hold the room lock or block the AppKit thread during authentication.
-        let unlock = self.unlock.clone();
-        let exit = self.exit.clone();
-        let id = tokio::task::spawn_blocking(move || {
-            let mut session = unlock
-                .lock()
-                .map_err(|_| anyhow::anyhow!("授权状态不可用，请重启近传"))?;
-            ensure!(!exit.is_cancelled(), "近传已退出");
-            let result = identity::load(addr, test, &mut session);
-            if exit.is_cancelled() {
-                session.clear();
-            }
-            result
-        })
-        .await??;
+        let server = self.clone();
+        let id = tokio::task::spawn_blocking(move || server.load_identity(addr)).await??;
         ensure!(!self.exit.is_cancelled(), "近传已退出");
         let listener = TcpListener::bind((addr, 0)).await?;
         let socket = listener.local_addr()?;

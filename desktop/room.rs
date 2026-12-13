@@ -54,6 +54,7 @@ fn left(end: Instant) -> u64 {
 }
 
 pub struct Device {
+    certificate: Option<crate::trust::Check>,
     file_limit: u64,
     key: String,
     id: String,
@@ -112,6 +113,7 @@ impl Drop for Session {
     }
 }
 pub struct Room {
+    pub trust: crate::trust::Store,
     pub session: Option<Session>,
     pub generation: String,
     pub pin: Option<String>,
@@ -145,6 +147,7 @@ impl Room {
         };
         let host_secret = seal::generate();
         Self {
+            trust: crate::trust::Store::new(test),
             session: None,
             generation: secret(),
             pin: None,
@@ -432,8 +435,9 @@ impl Room {
             check = code()
         }
         let token = secret();
-        let reply = json!({"token":token,"code":check,"seal":1});
+        let reply = json!({"token":token,"code":check,"seal":1,"proof":desktop});
         self.pending.push(Device {
+            certificate: None,
             file_limit: file_limit.clamp(LEGACY_LIMIT, LIMIT),
             key: key.to_owned(),
             id: secret(),
@@ -449,6 +453,34 @@ impl Room {
             cancel: self.session.as_ref().unwrap().cancel.child_token(),
         });
         Ok(reply)
+    }
+    pub fn prove(
+        &mut self,
+        ip: Ipv4Addr,
+        token: &str,
+        proof: &crate::trust::Proof,
+    ) -> Result<(), &'static str> {
+        let d = self
+            .pending
+            .iter_mut()
+            .find(|d| {
+                d.desktop
+                    && d.ip == ip
+                    && d.token == token
+                    && d.certificate.is_none()
+                    && d.end > Instant::now()
+            })
+            .ok_or("电脑验证申请已失效")?;
+        let host = digest(&self.session.as_ref().ok_or("共享已结束")?.root);
+        let fingerprint = proof
+            .verify(&host, token, &d.key)
+            .map_err(|_| "电脑证书验证失败")?;
+        d.certificate = Some(
+            self.trust
+                .check(ip, fingerprint)
+                .map_err(|_| "无法读取已记住的电脑证书")?,
+        );
+        Ok(())
     }
     pub fn cancel_request(&mut self, token: &str, ip: Ipv4Addr) -> bool {
         if let Some(index) = self
@@ -485,14 +517,31 @@ impl Room {
             "collapse" if host && self.pin.is_some() && self.generation == generation => {
                 self.collapsed = true;
             }
-            "allow" | "reject" if host && (self.pin.is_some() || self.collapsed) => {
+            "allow" | "reverify" | "reject" if host && (self.pin.is_some() || self.collapsed) => {
                 let index = self
                     .pending
                     .iter()
                     .position(|d| d.id == id)
                     .ok_or("申请已失效")?;
+                let pending = &self.pending[index];
+                if op != "reject" {
+                    if pending.end <= Instant::now() || self.devices.len() >= CAP {
+                        return Err("申请已失效");
+                    }
+                    if pending.desktop {
+                        let check = pending.certificate.as_ref().ok_or("电脑尚未通过证书验证")?;
+                        if check.changed() != (op == "reverify") {
+                            return Err("证书已变化，请重新核对");
+                        }
+                        self.trust
+                            .commit(check)
+                            .map_err(|_| "无法保存或证书记录已变化，请重新配对")?;
+                    } else if op == "reverify" {
+                        return Err("网页没有电脑证书");
+                    }
+                }
                 let d = self.pending.remove(index);
-                if op == "allow" && self.devices.len() < CAP {
+                if op != "reject" {
                     self.devices.push(d);
                     self.touch();
                     if self.devices.len() == CAP {
@@ -594,8 +643,13 @@ impl Room {
     pub fn requests(&self) -> Vec<Value> {
         self.pending
             .iter()
-            .filter(|d| d.end > Instant::now())
-            .map(|d| json!({"id": d.id,"name":d.display(true),"kind":d.kind,"ip":d.ip,"code":d.code}))
+            .filter(|d| d.end > Instant::now() && (!d.desktop || d.certificate.is_some()))
+            .map(|d| {
+                let cert=d.certificate.as_ref();
+                json!({"id": d.id,"name":d.display(true),"kind":d.kind,"ip":d.ip,"code":d.code,
+                    "certificate":cert.map(|c|c.short()),"known":cert.is_some_and(|c|c.known()),
+                    "changed":cert.is_some_and(|c|c.changed()),"previous":cert.and_then(|c|c.previous.as_deref()).map(|v|&v[..12])})
+            })
             .collect()
     }
     pub fn state(&self, who: &str) -> Value {
@@ -671,8 +725,7 @@ pub fn filename(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn display_priority_privacy_and_stale_results() {
+    fn test_room() -> Room {
         let mut room = Room::new(true);
         room.log_failed = true;
         room.session = Some(Session {
@@ -685,7 +738,54 @@ mod tests {
             cancel: CancellationToken::new(),
         });
         room.open();
-
+        room
+    }
+    #[test]
+    fn desktop_proof_required_and_rotation_must_be_confirmed() {
+        let mut r = test_room();
+        let ip = Ipv4Addr::new(192, 168, 50, 9);
+        let first = crate::identity::temporary().unwrap();
+        let other = crate::identity::temporary().unwrap();
+        let apply = |room: &mut Room, id: &crate::identity::Identity| {
+            let pin = room.pin.clone().unwrap();
+            let key = seal::public(&seal::generate());
+            let response = room
+                .join(ip, &pin, "Mac", "office", "", true, &key, LIMIT)
+                .unwrap();
+            let token = response["token"].as_str().unwrap();
+            let request = room.pending.last().unwrap().id.clone();
+            assert!(room.requests().is_empty());
+            assert!(room.action("host", "allow", &request, "", "").is_err());
+            let proof = crate::trust::Proof::sign(
+                id,
+                &digest(&room.session.as_ref().unwrap().root),
+                token,
+                &key,
+            )
+            .unwrap();
+            room.prove(ip, token, &proof).unwrap();
+            assert!(room.prove(ip, token, &proof).is_err());
+            request
+        };
+        let req = apply(&mut r, &first);
+        assert_eq!(r.requests()[0]["known"], false);
+        r.action("host", "reject", &req, "", "").unwrap();
+        let req = apply(&mut r, &first);
+        assert_eq!(r.requests()[0]["known"], false);
+        r.action("host", "allow", &req, "", "").unwrap();
+        let req = apply(&mut r, &first);
+        assert_eq!(r.requests()[0]["known"], true);
+        r.action("host", "reject", &req, "", "").unwrap();
+        let req = apply(&mut r, &other);
+        assert_eq!(r.requests()[0]["changed"], true);
+        assert!(r.action("host", "allow", &req, "", "").is_err());
+        assert!(r.trust.check(ip, digest(&first.root)).unwrap().known());
+        r.action("host", "reverify", &req, "", "").unwrap();
+        assert!(r.trust.check(ip, digest(&other.root)).unwrap().known());
+    }
+    #[test]
+    fn display_priority_privacy_and_stale_results() {
+        let mut room = test_room();
         let ip = Ipv4Addr::LOCALHOST;
         let connect = |r: &mut Room, model: &str, nickname: &str| {
             let pin = r.pin.clone().unwrap();

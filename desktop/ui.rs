@@ -41,7 +41,7 @@ struct Workspace {
     targets: Vec<String>,
     server: Server,
     generation: String,
-    pending_join: Option<(Peer, String)>,
+    pending_join: Option<(Peer, String, crate::trust::Check)>,
     state: Value,
     remote: Option<std::net::SocketAddr>,
     networks: Vec<lan::Network>,
@@ -158,16 +158,28 @@ impl App {
             selected: 0,
         }
     }
+    #[cfg(test)]
     fn join(&mut self, peer: Peer, pin: String) {
+        let check = self.views[0]
+            .server
+            .room
+            .lock()
+            .unwrap()
+            .trust
+            .peer(&peer)
+            .unwrap();
+        self.join_checked(peer, pin, check)
+    }
+    fn join_checked(&mut self, peer: Peer, pin: String, check: crate::trust::Check) {
         if let Some(i) = self.views.iter().position(|v| v.remote == Some(peer.addr)) {
             self.selected = i;
             return;
         }
         let server = self.views[0].server.clone();
-        let computer = server.host_name.clone();
+
         self.views.push(Workspace::new(
             server,
-            client::Target::Remote(peer, pin, computer),
+            client::Target::Remote(peer, pin, check),
         ));
         self.selected = self.views.len() - 1;
     }
@@ -193,7 +205,7 @@ impl Workspace {
             client::Target::Local { .. } => None,
             client::Target::Remote(peer, ..) => Some(peer.addr),
         };
-        let (tx, rx) = client::worker(target);
+        let (tx, rx) = client::worker(target, server.clone());
         let networks = if remote.is_none() {
             lan::networks(server.test)
         } else {
@@ -474,7 +486,18 @@ impl Workspace {
                                 match device.offer {
                                     Offer::Ready(peer) => {
                                         if ui.link("连接").clicked() {
-                                            self.pairing = Some(crate::pairing::Pairing::new(peer));
+                                            let check =
+                                                self.server.room.lock().unwrap().trust.peer(&peer);
+                                            match check {
+                                                Ok(check) => {
+                                                    self.pairing = Some(
+                                                        crate::pairing::Pairing::new(peer, check),
+                                                    )
+                                                }
+                                                Err(_) => {
+                                                    self.tell("无法读取电脑证书记录，已停止配对")
+                                                }
+                                            }
                                         }
                                     }
                                     Offer::Idle if !udp.contains(&device.ip) => {
@@ -546,7 +569,8 @@ impl Workspace {
             }
             ui.label(mono(format!("主机 IP  {}", addr.ip())));
             if s["waiting"] == true {
-                hint(ui, "请与主机核对数字");
+                hint(ui, "请与主机核对数字和本机指纹");
+                ui.label(mono(format!("本机指纹  {}", value(&s["localCertificate"]))));
                 ui.label(mono(value(&s["code"])).size(30.));
             }
             self.local_identity(ui, s);
@@ -1316,8 +1340,9 @@ impl Workspace {
                 Decision::Pending => (),
                 Decision::Cancel => self.pairing = None,
                 Decision::Connect(peer, pin) => {
+                    let check = dialog.check.clone();
                     self.pairing = None;
-                    self.pending_join = Some((peer, pin));
+                    self.pending_join = Some((peer, pin, check));
                 }
             }
         }
@@ -1395,6 +1420,26 @@ impl App {
                 for request in &requests {
                     let id = value(&request["id"]);
                     ui.push_id(id, |ui| {
+                        let changed = request["changed"] == true;
+                        let confirm_id = ui.id().with("certificate");
+                        let mut verified =
+                            ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
+                        if changed {
+                            ui.colored_label(
+                                Color32::from_rgb(255, 165, 99),
+                                format!(
+                                    "电脑证书已变化  ·  上次 {}  →  当前 {}，无法确认时请拒绝",
+                                    value(&request["previous"]),
+                                    value(&request["certificate"])
+                                ),
+                            );
+                            if ui
+                                .checkbox(&mut verified, "我已与对方重新核对本机指纹")
+                                .changed()
+                            {
+                                ui.data_mut(|d| d.insert_temp(confirm_id, verified));
+                            }
+                        }
                         ui.horizontal(|ui| {
                             let kind = value(&request["kind"]);
                             icon(
@@ -1416,13 +1461,29 @@ impl App {
                                     ui,
                                     format!("{}  ·  {}  请求连接本机", kind, value(&request["ip"])),
                                 );
+                                if let Some(fp) = request["certificate"].as_str() {
+                                    let status = if request["known"] == true {
+                                        "已自动验证"
+                                    } else {
+                                        "请核对指纹"
+                                    };
+                                    ui.label(mono(format!("{status}  {fp}")));
+                                } else {
+                                    hint(ui, "网页连接 · 无电脑证书");
+                                }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if action(ui, "允许连接", true) {
-                                    decision = Some((id, true));
+                                if ui
+                                    .add_enabled_ui(!changed || verified, |ui| {
+                                        action(ui, "允许连接", true)
+                                    })
+                                    .inner
+                                {
+                                    decision =
+                                        Some((id, if changed { "reverify" } else { "allow" }));
                                 }
                                 if action(ui, "拒绝", false) {
-                                    decision = Some((id, false));
+                                    decision = Some((id, "reject"));
                                 }
                                 ui.label(
                                     mono(format!("核对码  {}", value(&request["code"]))).size(18.),
@@ -1432,10 +1493,10 @@ impl App {
                     });
                 }
             });
-        if let Some((id, allow)) = decision
-            && host.decide_pairing(id, allow).is_err()
+        if let Some((id, op)) = decision
+            && let Err(error) = host.decide_pairing(id, op)
         {
-            self.views[self.selected].tell("申请已过期或已处理，请对方重新申请");
+            self.views[self.selected].tell(error);
         }
     }
     fn show(&mut self, ctx: &Context) {
@@ -1558,8 +1619,8 @@ impl App {
         }
         let view = &mut self.views[self.selected];
         view.draw(ctx, &tabs);
-        if let Some((peer, pin)) = view.pending_join.take() {
-            self.join(peer, pin);
+        if let Some((peer, pin, check)) = view.pending_join.take() {
+            self.join_checked(peer, pin, check);
         } else {
             self.selected = next;
         }
@@ -2152,7 +2213,10 @@ mod tests {
         until(&mut app, &ctx, |app| {
             app.views.len() == 1 && a.room.lock().unwrap().pending.is_empty()
         });
-        app.join(first, first_pin);
+        // Leaving a pending request must not enroll either peer.
+        assert!(!home.room.lock().unwrap().trust.peer(&first)?.known());
+        assert!(!a.room.lock().unwrap().trust.peer(&first)?.known());
+        app.join(first.clone(), first_pin);
         app.join(second, second_pin);
         until(&mut app, &ctx, |app| {
             app.views[1..].iter().all(|v| v.state["waiting"] == true)
@@ -2162,6 +2226,11 @@ mod tests {
         until(&mut app, &ctx, |app| {
             app.views.iter().all(|v| v.state["connected"] == true)
         });
+        // Independent stores, one connection direction. The test instances
+        // use the same test CA but different ports and freshly issued leaves.
+        assert!(home.room.lock().unwrap().trust.peer(&first)?.known());
+        assert!(a.room.lock().unwrap().trust.peer(&first)?.known());
+        assert!(b.room.lock().unwrap().trust.peer(&first)?.known());
         // Render both the phone host and guest at the minimum supported size.
         for i in [0, 1, 2] {
             app.selected = i;

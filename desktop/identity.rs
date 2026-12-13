@@ -21,6 +21,8 @@ pub struct Identity {
     pub name: String,
     pub until: String,
     pub fingerprint: String,
+    pub leaf: Vec<u8>,
+    pub signer: KeyPair,
     pub tls: TlsAcceptor,
 }
 pub fn digest(data: &[u8]) -> String {
@@ -88,7 +90,8 @@ fn issue(data: &[u8], ip: Ipv4Addr) -> Result<Identity> {
         .to_owned();
     let until = parsed.validity().not_after.to_datetime();
     let issuer = Issuer::from_ca_cert_der(&CertificateDer::from(root.as_slice()), key)?;
-    let leaf_key = KeyPair::generate()?;
+    // Desktop proof v1 fixes the delegated signing algorithm independently of the CA.
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
     let mut params = CertificateParams::new(vec![ip.to_string()])?;
     let now = OffsetDateTime::now_utc();
     params.not_before = now - Duration::minutes(10);
@@ -122,6 +125,8 @@ fn issue(data: &[u8], ip: Ipv4Addr) -> Result<Identity> {
         name,
         until: until.date().to_string(),
         fingerprint,
+        leaf: leaf.der().to_vec(),
+        signer: leaf_key,
         tls: TlsAcceptor::from(Arc::new(config)),
     })
 }
@@ -199,6 +204,11 @@ fn load_in(
     Ok(identity)
 }
 
+#[cfg(test)]
+pub fn temporary() -> Result<Identity> {
+    issue(&create(true)?, Ipv4Addr::LOCALHOST)
+}
+
 fn persist(target: &Path, sealed: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(target.parent().context("证书目录异常")?)?;
     tmp.write_all(sealed)?;
@@ -210,6 +220,21 @@ fn persist(target: &Path, sealed: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signing_binds_guest_host_request_and_key() -> Result<()> {
+        use crate::trust::Proof;
+        let ip = Ipv4Addr::LOCALHOST;
+        let guest = issue(&create(true)?, ip)?;
+        let host = digest(&issue(&create(true)?, ip)?.root);
+        let token = crate::room::secret();
+        let key = crate::seal::public(&crate::seal::generate());
+        let proof = Proof::sign(&guest, &host, &token, &key)?;
+        assert_eq!(proof.verify(&host, &token, &key)?, digest(&guest.root));
+        assert!(proof.verify(&host, &crate::room::secret(), &key).is_err());
+        assert!(proof.verify(&digest(b"other"), &token, &key).is_err());
+        assert!(proof.verify(&host, &token, "other").is_err());
+        Ok(())
+    }
     #[test]
     fn stable_profile_keeps_verified_legacy_root() -> Result<()> {
         let root = tempfile::tempdir()?;

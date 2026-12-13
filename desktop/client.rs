@@ -1,11 +1,15 @@
 //! Native client for the same authenticated API used by the browser.
 mod keys;
 mod transfer;
-use crate::seal;
 use crate::{
     attachments::{self, Source},
     lan::Peer,
     room::LIMIT,
+};
+use crate::{
+    seal,
+    server::Server,
+    trust::{Check, Proof},
 };
 use anyhow::{Context, Result, bail, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -74,14 +78,18 @@ impl Api {
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(10))
     }
-    fn connect(peer: Peer, pin: &str, computer: Option<&str>) -> Result<Self> {
-        // The user compares the root fingerprint before joining. Only this
-        // client trusts it; the OS trust store is never modified.
+    fn connect(peer: Peer, pin: &str, computer: Option<&str>, server: &Server) -> Result<Self> {
+        // Constrain HTTPS to the exact root checked in the pairing dialog.
         let client = Self::client()
             .https_only(true)
             .tls_built_in_root_certs(false)
             .add_root_certificate(Certificate::from_der(&peer.root)?)
             .build()?;
+        let ip = crate::lan::networks(server.test)
+            .first()
+            .context("没有可用的本机网络")?
+            .ip;
+        let id = server.load_identity(ip)?;
         let secret = seal::generate();
         let public = seal::public(&secret);
         let mut api = Self {
@@ -97,7 +105,8 @@ impl Api {
         let mut request = api
             .post("join", pin)
             .header("X-Device", name)
-            .header("X-Public-Key", public)
+            .header("X-Public-Key", &public)
+            .header("X-LanBridge-Proof", "1")
             .header("X-File-Limit", LIMIT)
             .header("X-LanBridge-Desktop", "1");
         if let Some(name) = computer {
@@ -114,6 +123,24 @@ impl Api {
             let _ = api.post("leave", "").send();
             bail!("请升级主机，两端都需支持加密");
         }
+        let prove = || -> Result<()> {
+            ensure!(
+                result["proof"] == true,
+                "请将主机也升级到 alpha.15 或更高版本"
+            );
+            let proof = Proof::sign(&id, &peer.fingerprint(), &api.token, &public)?;
+            checked(
+                api.post("prove", "")
+                    .body(serde_json::to_vec(&proof)?)
+                    .send()?,
+            )?;
+            Ok(())
+        };
+        if let Err(e) = prove() {
+            let _ = api.post("leave", "").send();
+            return Err(e);
+        }
+        api.keys.borrow_mut().local_certificate = Some(crate::identity::digest(&id.root));
         Ok(api)
     }
     fn post(&self, op: &str, val: &str) -> RequestBuilder {
@@ -215,14 +242,15 @@ impl Api {
 // the host or to another guest when a network connection disappears.
 pub enum Target {
     Local { origin: String, token: String },
-    Remote(Peer, String, Option<String>),
+    Remote(Peer, String, Check),
 }
 pub type Commands = Sender<(Command, String, Vec<String>)>;
-pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
+pub fn worker(target: Target, server: Server) -> (Commands, Receiver<Update>) {
     let (tx, rx) = mpsc::channel();
     let (output, updates) = mpsc::channel();
     thread::spawn(move || {
         let remote = matches!(target, Target::Remote(..));
+        let mut pending = None;
         let api = match target {
             Target::Local { origin, token } => Api::client()
                 .build()
@@ -235,7 +263,16 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
                     targets: vec![],
                 })
                 .map_err(Into::into),
-            Target::Remote(peer, pin, computer) => Api::connect(peer, &pin, computer.as_deref()),
+            Target::Remote(peer, pin, check) => {
+                if server.room.lock().unwrap().trust.peer(&peer).ok().as_ref() != Some(&check) {
+                    let _ = output.send(Update::Closed(
+                        "证书记录已变化或无法读取，请重新核对".into(),
+                    ));
+                    return;
+                }
+                pending = Some(check);
+                Api::connect(peer, &pin, server.host_name.as_deref(), &server)
+            }
         };
         let mut api = match api {
             Ok(api) => api,
@@ -249,6 +286,15 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
         loop {
             match api.state() {
                 Ok(state) => {
+                    if state["connected"] == true
+                        && let Some(check) = pending.take()
+                        && server.room.lock().unwrap().trust.commit(&check).is_err()
+                    {
+                        let _ = output.send(Update::Closed(
+                            "证书记录已变化或无法保存，请重新核对".into(),
+                        ));
+                        break;
+                    }
                     failures = 0;
 
                     if output.send(Update::State(state)).is_err() {
@@ -299,7 +345,7 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{room, server::Server};
+    use crate::room;
     #[test]
     fn collapsed_invitation_only_refreshes_on_expansion() -> Result<()> {
         let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
@@ -357,7 +403,7 @@ mod tests {
                 r.pin.clone().unwrap(),
             )
         };
-        let mut client = Api::connect(peer, &pin, None)?;
+        let mut client = Api::connect(peer, &pin, None, &server)?;
         {
             let mut r = server.room.lock().unwrap();
             let id = r.requests()[0]["id"].as_str().unwrap().to_owned();
@@ -435,14 +481,17 @@ mod tests {
         };
         let mut invalid = peer.clone();
         invalid.root[0] ^= 1;
-        assert!(Api::connect(invalid, pin, None).is_err());
+        assert!(Api::connect(invalid, pin, None, &server).is_err());
         let computer = "工作室的 MacBook Pro · 研发与设计 (2026)";
-        let mut guest = Api::connect(peer.clone(), pin, Some(computer))?;
+        let mut guest = Api::connect(peer.clone(), pin, Some(computer), &server)?;
         let request = &host.state()?["requests"][0];
         assert_eq!(request["name"], computer);
         let waiting = guest.state()?;
         assert!(!waiting.to_string().contains(computer));
         assert_eq!(waiting["code"], request["code"]);
+        assert!(request["certificate"].is_string());
+        assert_eq!(waiting["localCertificate"], request["certificate"]);
+        assert_eq!(request["known"], false);
         assert!(waiting.get("hostName").is_none());
         host.send(
             Command::Act("allow", request["id"].as_str().unwrap().into()),
@@ -614,8 +663,9 @@ mod tests {
                 .is_err()
         );
         // A second approved guest with the same IP cannot list or fetch it.
-        let another = Api::connect(peer, active["pin"].as_str().unwrap(), None)?;
+        let another = Api::connect(peer, active["pin"].as_str().unwrap(), None, &server)?;
         let pending = host.state()?;
+        assert_eq!(pending["requests"][0]["known"], true);
         host.send(
             Command::Act(
                 "allow",

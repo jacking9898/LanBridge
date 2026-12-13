@@ -116,7 +116,7 @@ impl Book {
         let file = self.file.as_ref().context("无法读取已记住的电脑")?;
         Self::write(file, &self.entries.keys().collect::<Vec<_>>())
     }
-    fn write(file: &std::path::Path, data: &impl serde::Serialize) -> Result<()> {
+    pub(crate) fn write(file: &std::path::Path, data: &impl serde::Serialize) -> Result<()> {
         let dir = file.parent().context("没有设置目录")?;
         fs::create_dir_all(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;

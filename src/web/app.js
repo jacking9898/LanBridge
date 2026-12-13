@@ -268,12 +268,20 @@ function renderQueue(requests){
  lastQueue=ids;show('requests',!!ids);$('queue').replaceChildren();
  for(const r of requests){
   const row=make('div','request'),allow=make('button','primary allow','允许连接'),deny=make('button','soft reject','拒绝');
-  row.append(deviceInfo(r),make('b','verifyCode',r.code),deny,allow);
+  const info=deviceInfo(r);
+  const status=r.changed?'证书已变化，请重新核对':r.known?'已自动验证':'请核对指纹';
+  info.append(make('div','',r.certificate?status+' · '+r.certificate:'网页连接 · 无电脑证书'));
+  row.append(info,make('b','verifyCode',r.code),deny,allow);
   async function decide(op){
    allow.disabled=deny.disabled=true;
    if(!await run(op,r.id))allow.disabled=deny.disabled=false;
   }
-  allow.onclick=()=>decide('allow');deny.onclick=()=>decide('reject');
+  allow.onclick=()=>{
+   if(r.changed){
+    ask('电脑证书已变化','上次 '+r.previous+'，当前 '+r.certificate+'。请在对方电脑上重新核对本机指纹，无法确认时请拒绝。','已核对并允许',ok=>ok&&decide('reverify'));
+   }else decide('allow');
+  };
+  deny.onclick=()=>decide('reject');
   $('queue').append(row);
  }
 }

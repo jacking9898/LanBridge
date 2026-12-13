@@ -497,14 +497,11 @@ async function main(){
   }});
   return res.status;
  },[initialCode,macName]);
- assert.equal(status,200);
- await admin.locator('.request').getByText(macName,{exact:true}).waitFor();
- assert.equal(await admin.locator('.request small').innerText(),'127.0.0.1');
+ assert.equal(status,409);
+ assert.equal(await admin.locator('.request').count(),0);
  assert.ok(!(await admin.innerText('#recent')).includes(macName));
- await admin.click('.reject');
- await admin.waitForFunction(code=>document.getElementById('pin').innerText!==code,initialCode);
  await macGuest.close();
- console.log('PASS host sees native Mac name and IP before approval');
+ console.log('PASS desktop name without certificate proof cannot request approval');
  await phone.goto(base2+'/#'+await admin.innerText('#pin'));
  await admin.click('.allow');
  await phone.waitForSelector('#active');

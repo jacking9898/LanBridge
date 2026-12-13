@@ -1,5 +1,5 @@
 //! One native text editor handles the six slots, including keyboard navigation,
-//! selection, undo, and paste. The certificate check is always explicit.
+//! selection, undo, and paste. First use and certificate changes require explicit confirmation.
 use crate::{lan::Peer, theme::*};
 use eframe::egui::{Frame, text::CCursor, *};
 use std::{any::TypeId, ops::Range};
@@ -169,6 +169,7 @@ pub struct Pairing {
     peer: Peer,
     code: Code,
     verified: bool,
+    pub check: crate::trust::Check,
     first: bool,
 }
 pub enum Decision {
@@ -178,11 +179,12 @@ pub enum Decision {
 }
 
 impl Pairing {
-    pub fn new(peer: Peer) -> Self {
+    pub fn new(peer: Peer, check: crate::trust::Check) -> Self {
         Self {
             peer,
             code: Code::default(),
-            verified: false,
+            verified: check.known(),
+            check,
             first: true,
         }
     }
@@ -235,10 +237,30 @@ impl Pairing {
                     .stroke(Stroke::new(1., LINE))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        if self.check.changed() {
+                            ui.colored_label(
+                                Color32::from_rgb(255, 165, 99),
+                                "主机证书已变化，请重新核对。无法确认时请取消。",
+                            );
+                            hint(
+                                ui,
+                                format!(
+                                    "上次指纹  {}",
+                                    &self.check.previous.as_ref().unwrap()[..12]
+                                ),
+                            );
+                        }
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 5.;
-                                hint(ui, "核对主机证书指纹 · 前 12 位");
+                                hint(
+                                    ui,
+                                    if self.check.known() {
+                                        "主机证书 · 指纹前 12 位"
+                                    } else {
+                                        "核对主机证书指纹 · 前 12 位"
+                                    },
+                                );
                                 let fp = self.peer.fingerprint();
                                 ui.label(
                                     mono(format!("{} {} {}", &fp[..4], &fp[4..8], &fp[8..12]))
@@ -246,7 +268,10 @@ impl Pairing {
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if verify(ui, &mut self.verified).changed() && self.verified {
+                                if self.check.known() {
+                                    ui.colored_label(MINT, "已自动验证");
+                                } else if verify(ui, &mut self.verified).changed() && self.verified
+                                {
                                     refocus = true;
                                 }
                             });
@@ -390,7 +415,8 @@ mod tests {
             addr: "127.0.0.1:4567".parse().unwrap(),
             root: vec![9; 512],
         };
-        let mut dialog = Pairing::new(peer.clone());
+        let mut store = crate::trust::Store::new(true);
+        let mut dialog = Pairing::new(peer.clone(), store.peer(&peer).unwrap());
         let frame = |d: &mut Pairing, events: Vec<Event>| {
             let mut result = Decision::Pending;
             let out = ctx.run(
@@ -453,7 +479,7 @@ mod tests {
         assert!(
             matches!(frame(&mut dialog,vec![key(Key::Enter)]).1, Decision::Connect(_,pin) if pin=="012349")
         );
-        let mut next = Pairing::new(peer);
+        let mut next = Pairing::new(peer.clone(), store.peer(&peer).unwrap());
         for _ in 0..3 {
             frame(&mut next, vec![]);
         }
@@ -461,6 +487,20 @@ mod tests {
         assert!(matches!(
             frame(&mut next, vec![key(Key::Escape)]).1,
             Decision::Cancel
+        ));
+        store.commit(&next.check).unwrap();
+        let mut moved = peer;
+        moved.addr.set_port(9876);
+        let known = Pairing::new(moved.clone(), store.peer(&moved).unwrap());
+        assert!(known.verified && known.code.digits.is_empty());
+        moved.root[0] ^= 1;
+        let mut changed = Pairing::new(moved.clone(), store.peer(&moved).unwrap());
+        assert!(changed.check.changed() && !changed.verified);
+        frame(&mut changed, vec![]);
+        frame(&mut changed, vec![Event::Paste("012349".into())]);
+        assert!(matches!(
+            frame(&mut changed, vec![key(Key::Enter)]).1,
+            Decision::Pending
         ));
     }
 }
