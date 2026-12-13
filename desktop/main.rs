@@ -7,6 +7,7 @@ mod identity;
 mod known;
 mod lan;
 mod names;
+mod pairing;
 mod picker;
 mod room;
 mod server;

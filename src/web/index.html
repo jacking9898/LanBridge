@@ -74,8 +74,13 @@
     <button class="primary full" id="pairedTrust">已完成信任，开启配对</button>
     <button class="plain full" id="cancelTrust">关闭证书下载</button>
   </div>
+  <div class="spread" id="inviteHeader" hidden>
+    <h2>配对邀请</h2>
+    <button class="plain" id="foldInvite" aria-controls="invite" aria-expanded="true">收起</button>
+  </div>
+  <p class="muted" id="foldHint" hidden></p>
   <div id="invite" hidden>
-    <div class="spread"><h2>扫码连接</h2><span class="muted" id="time"></span></div>
+    <span class="muted" id="time"></span>
     <canvas width="360" height="360" id="qr" aria-label="连接二维码"></canvas>
     <div class="spread address"><span id="addr"></span><button class="plain" title="复制地址" aria-label="复制地址" data-i="copy" id="copy"></button></div>
     <div class="spread manual"><span>手动配对码</span><strong id="pin"></strong></div>

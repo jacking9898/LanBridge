@@ -322,6 +322,43 @@ pub fn brand(ui: &mut Ui) {
     ui.label(RichText::new("近传").size(23.).strong().color(INK));
     ui.label(RichText::new("LanBridge").size(19.).color(INK));
 }
+pub fn discovery_switch(ui: &mut Ui, enabled: &mut bool) -> Response {
+    let (r, mut res) = ui.allocate_exact_size(vec2(107., 34.), Sense::click());
+    if res.clicked() {
+        *enabled = !*enabled;
+        res.mark_changed();
+    }
+    res.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *enabled, "自动发现")
+    });
+    let t = ui.ctx().animate_bool_with_time(res.id, *enabled, 0.14);
+    let p = ui.painter();
+    let track = Rect::from_center_size(pos2(r.right() - 20., r.center().y), vec2(40., 22.));
+    let on = if res.hovered() {
+        rgb(100, 238, 214)
+    } else {
+        rgb(54, 220, 193)
+    };
+    let off = if res.hovered() {
+        rgb(86, 111, 144)
+    } else {
+        rgb(60, 80, 107)
+    };
+    p.rect_filled(track, 11., if *enabled { on } else { off });
+    let knob = pos2(track.left() + 11. + 18. * t, track.center().y);
+    p.circle_filled(knob, 8., if *enabled { rgb(7, 40, 50) } else { INK });
+    p.text(
+        pos2(r.left(), r.center().y),
+        Align2::LEFT_CENTER,
+        "自动发现",
+        FontId::proportional(14.),
+        if *enabled { INK } else { MUTED },
+    );
+    if res.has_focus() {
+        p.rect_stroke(r.expand(2.), 10., Stroke::new(1.5, ICE), StrokeKind::Inside);
+    }
+    res.on_hover_cursor(CursorIcon::PointingHand)
+}
 pub fn radar(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 110.), Sense::hover());
     let p = ui.painter();

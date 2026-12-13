@@ -45,7 +45,7 @@ pub struct Device {
 }
 impl Device {
     fn display(&self, host: bool) -> &str {
-        // Reverse DNS can identify a user. Keep it on the host.
+        // System and DNS names may identify a user. Only show them to the host.
         if host && let Some(label) = &self.network_name {
             return label;
         }
@@ -84,6 +84,8 @@ pub struct Room {
     pub writing: HashMap<String, u64>,
     pub expiry: Instant,
     pub invite: Instant,
+    pub collapsed: bool,
+    resume_ip: Option<Ipv4Addr>,
     attempts: VecDeque<Instant>,
     serial: u32,
     pub recent: VecDeque<Value>,
@@ -112,6 +114,8 @@ impl Room {
             writing: HashMap::new(),
             expiry: Instant::now(),
             invite: Instant::now(),
+            collapsed: false,
+            resume_ip: None,
             attempts: VecDeque::new(),
             serial: 0,
             recent: VecDeque::new(),
@@ -164,6 +168,8 @@ impl Room {
         if self.session.take().is_some() {
             self.record("局域网监听结束");
         }
+        self.collapsed = false;
+        self.resume_ip = None;
         self.generation = secret();
         self.items.clear();
         self.devices.clear();
@@ -179,13 +185,45 @@ impl Room {
         if self.session.is_none() {
             return;
         }
-        if self.devices.is_empty() && self.invite <= Instant::now()
-            || !self.devices.is_empty() && self.expiry <= Instant::now()
-        {
+        let now = Instant::now();
+        if self.devices.is_empty() && self.invite <= now {
+            // Preserve the five-minute shutdown of an unused listener.
+            // Only the selected interface is needed to start a fresh invitation.
+            let resume = self
+                .session
+                .as_ref()
+                .filter(|s| self.collapsed && s.setup.is_none())
+                .map(|s| s.net.ip);
+            self.clear();
+            self.resume_ip = resume;
+            self.collapsed = resume.is_some();
+        } else if !self.devices.is_empty() && self.expiry <= now {
             self.clear()
-        } else if self.pin.is_some() && self.invite <= Instant::now() {
-            self.open()
+        } else if self.pin.is_some() && self.invite <= now {
+            self.rotate_invitation()
         }
+    }
+    fn rotate_invitation(&mut self) {
+        if self.collapsed {
+            self.pin = None;
+        } else {
+            self.open();
+        }
+    }
+    pub fn expand(&mut self) -> anyhow::Result<Option<Ipv4Addr>> {
+        self.tick();
+        anyhow::ensure!(
+            self.collapsed && self.devices.len() < CAP,
+            "当前邀请不可展开"
+        );
+        if let Some(ip) = self.resume_ip {
+            return Ok(Some(ip));
+        }
+        self.collapsed = false;
+        if self.pin.is_none() {
+            self.open();
+        }
+        Ok(None)
     }
     pub fn owner(&self, token: &str, ip: Ipv4Addr) -> Option<&str> {
         self.devices
@@ -237,12 +275,16 @@ impl Room {
     pub fn lookup_ip(&self, id: &str) -> Option<Ipv4Addr> {
         self.devices
             .iter()
-            .find(|d| d.id == id && !d.custom)
+            .find(|d| d.id == id && !d.custom && d.network_name.is_none())
             .map(|d| d.ip)
     }
 
     pub fn set_network_name(&mut self, id: &str, label: &str) {
-        let Some(index) = self.devices.iter().position(|d| d.id == id && !d.custom) else {
+        let Some(index) = self
+            .devices
+            .iter()
+            .position(|d| d.id == id && !d.custom && d.network_name.is_none())
+        else {
             return;
         };
         self.devices[index].network_name = Some(self.unique(label, id));
@@ -253,7 +295,7 @@ impl Room {
         ip: Ipv4Addr,
         pin: &str,
         device: &str,
-        model: &str,
+        device_hint: &str,
         nickname: &str,
         desktop: bool,
     ) -> Result<Value, &'static str> {
@@ -283,12 +325,20 @@ impl Room {
         self.serial += 1;
         let nickname = names::label(nickname);
         let fallback = format!("{kind} {:02}", self.serial);
-        let name = self.unique(
-            nickname
-                .or_else(|| names::model(model))
-                .unwrap_or(&fallback),
-            "",
-        );
+        let model = if desktop {
+            None
+        } else {
+            names::model(device_hint)
+        };
+        let name = self.unique(nickname.or(model).unwrap_or(&fallback), "");
+        let computer = device_hint.trim();
+        let network_name = (desktop
+            && nickname.is_none()
+            && matches!(kind, "Mac" | "Windows" | "Linux")
+            && clean(computer, 255)
+            && !matches!(computer, "主机" | "我")
+            && computer.parse::<Ipv4Addr>().is_err())
+        .then(|| self.unique(computer, ""));
         let mut check = code();
         while self.pending.iter().any(|d| d.code == check) {
             check = code()
@@ -304,7 +354,7 @@ impl Room {
             kind: kind.to_owned(),
             desktop,
             custom: nickname.is_some(),
-            network_name: None,
+            network_name,
             end: after(60),
             cancel: self.session.as_ref().unwrap().cancel.child_token(),
         });
@@ -342,7 +392,10 @@ impl Room {
     ) -> Result<(), &'static str> {
         let host = who == "host";
         match op {
-            "allow" | "reject" if host && self.pin.is_some() => {
+            "collapse" if host && self.pin.is_some() && self.generation == generation => {
+                self.collapsed = true;
+            }
+            "allow" | "reject" if host && (self.pin.is_some() || self.collapsed) => {
                 let index = self
                     .pending
                     .iter()
@@ -357,11 +410,12 @@ impl Room {
                     }
                     self.record("主机允许连接")
                 } else {
-                    self.open();
+                    self.rotate_invitation();
                     self.record("主机拒绝连接")
                 }
             }
             "invite" | "pause" if host && (1..CAP).contains(&self.devices.len()) => {
+                self.collapsed = false;
                 if op == "pause" {
                     self.pin = None;
                     self.pending.clear()
@@ -375,6 +429,7 @@ impl Room {
             }
             "renew"
                 if host
+                    && !self.collapsed
                     && self.pin.as_deref() == Some(id)
                     && self.generation == generation
                     && self.devices.is_empty() =>
@@ -399,7 +454,7 @@ impl Room {
                         drop(old);
                     });
                 } else if self.devices.len() == CAP - 1 {
-                    self.open()
+                    self.rotate_invitation()
                 }
             }
             "rename" => {
@@ -433,7 +488,7 @@ impl Room {
         self.pending
             .iter()
             .filter(|d| d.end > Instant::now())
-            .map(|d| json!({"id": d.id,"name":d.name,"ip":d.ip,"code":d.code}))
+            .map(|d| json!({"id": d.id,"name":d.display(true),"kind":d.kind,"ip":d.ip,"code":d.code}))
             .collect()
     }
     pub fn state(&self, who: &str) -> Value {
@@ -465,7 +520,7 @@ impl Room {
             })
             .collect();
         json!({"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
-            "generation":self.generation,"pin":host.then_some(&self.pin),"requests":requests,
+            "generation":self.generation,"inviteCollapsed":host && self.collapsed,"pin":host.then_some(&self.pin),"requests":requests,
             "recent":host.then_some(&self.recent),"logPath":(host&&!self.log_failed).then_some(&self.log),
             "inviteSeconds":left(self.invite),"seconds":left(self.expiry),"setupSeconds":left(self.invite),
             "enrollment":enrollment,"address":sharing.map(|s|&s.address),"fingerprint":sharing.map(|s|&s.fingerprint),

@@ -98,7 +98,7 @@ async function api(op,value='',body=null){
   if(/^\d{6}$/.test(fragment)&&!state)Object.assign(headers,initialTimings);
  }
  if(op==='rename'){headers['X-Name']=encodeURIComponent(body);body=null}
- const waitForUnlock=host&&['on','trust','certificate'].includes(op);
+ const waitForUnlock=host&&['on','trust','certificate','expand'].includes(op);
  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),waitForUnlock?90000:10000);
  let res;
  try{res=await fetch('/api/'+op,{method:'POST',headers,body,signal:controller.signal})}
@@ -260,14 +260,27 @@ function render(s){
  set('status',s.connected?'已授权 '+s.devices.length+' / '+s.capacity:s.pin?'等待连接':'未开启');$('status').classList.toggle('live',live);
  if(ca)set('status','证书设置中');
  if(!host)set('status','已连接');
- show('setup',!live&&!ca);show('invite',!!s.pin);show('active',s.connected);show('off',live||!!s.address);
+ const folded=host&&s.inviteCollapsed&&s.devices.length<s.capacity;
+ show('inviteHeader',!!s.pin||folded);
+ set('foldInvite',folded?'展开':'收起');
+ $('foldInvite').setAttribute('aria-expanded',String(!folded));
+ show('foldHint',folded);
+ if(folded){
+  set('foldHint',s.pin?'当前配对码到期前仍可使用。':'邀请已失效，展开时重新生成。');
+  if(!live)set('status','邀请已过期');
+ }
+ show('setup',!live&&!ca&&!folded);show('invite',!!s.pin&&!folded);show('active',s.connected);show('off',live||!!s.address||folded);
  set('off',!host?'断开本机':live?'结束共享':'关闭监听');
  if(host&&!ca)diagnostics(s);else show('diagnosis',false);
- if(s.pin){
+ if(s.pin&&!folded){
   set('addr',s.address);set('pin',s.pin);set('fp',s.fingerprint.match(/../g).join(' '));
   set('time',Math.floor(s.inviteSeconds/60)+':'+String(s.inviteSeconds%60).padStart(2,'0')+(s.connected?' 后换码':' 后过期'));
   show('renewRow',!s.connected);
   qr(s.address+'/#'+s.pin);
+ }else if(host&&!ca&&lastQr){
+  lastQr='';
+  $('qr').getContext('2d').clearRect(0,0,$('qr').width,$('qr').height);
+  for(const id of ['addr','pin','time','fp'])set(id,'');
  }
  renderDevices(s);renderQueue(s.requests||[]);
  if(s.connected){
@@ -278,7 +291,7 @@ function render(s){
    set('hostIp',location.hostname);
    show('hostInfo',true);
   }
-  show('inviteToggle',host&&!full);
+  show('inviteToggle',host&&!full&&(!folded||!!s.pin));
   set('inviteToggle',s.pin?'暂停配对':'添加设备');
   set('expiry',(full&&host?'名额已满，断开一台可继续扫码。':'')+'无收发时约 '+Math.ceil(s.seconds/60)+' 分钟后清空。');
  }
@@ -333,6 +346,11 @@ $('renew').onclick=async()=>{
  $('renew').disabled=true;
  try{if(await run('renew',state.pin))toast('已重新计时 5 分钟，手机可以继续打开原链接')}
  finally{$('renew').disabled=false}
+};
+$('foldInvite').onclick=async()=>{
+ $('foldInvite').disabled=true;
+ try{await run(state.inviteCollapsed?'expand':'collapse')}
+ finally{$('foldInvite').disabled=false}
 };
 $('inviteToggle').onclick=()=>run(state.pin?'pause':'invite');
 $('off').onclick=()=>ask(host?'结束共享？':'断开本机？',host||state.devices.length===1?'将断开所有连接并清空共享区，请先保存需要的内容。':'你上传的内容会被移除，其他设备仍可继续传输。',host?'结束共享':'断开',async ok=>{

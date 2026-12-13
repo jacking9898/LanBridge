@@ -242,7 +242,7 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
             return Err(DENY);
         }
         match op {
-            "on" | "host" | "certificate" | "trust" | "off" => {
+            "on" | "host" | "certificate" | "trust" | "off" | "expand" => {
                 if let Err(error) = server.configure(op, value).await {
                     return Ok(
                         (StatusCode::CONFLICT, format!("无法完成操作：{error}")).into_response()
@@ -288,14 +288,26 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                 }
                 decode(encoded).unwrap_or_default()
             };
+            let desktop = h("x-lanbridge-desktop") == "1";
+            let device_hint = if desktop {
+                // UTF-8, percent-encoded, at most 255 Unicode scalar values.
+                let raw = h("x-lanbridge-computer");
+                if raw.len() <= 255 * 12 {
+                    decode(raw).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else {
+                hint("x-device-model")
+            };
             let join = r
                 .join(
                     ip,
                     value,
                     h("x-device"),
-                    &hint("x-device-model"),
+                    &device_hint,
                     &hint("x-device-nickname"),
-                    h("x-lanbridge-desktop") == "1",
+                    desktop,
                 )
                 .map_err(conflicting)?;
             r.record("申请响应 HTTP 200");

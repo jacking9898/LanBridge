@@ -43,9 +43,7 @@ struct Workspace {
     remote: Option<std::net::SocketAddr>,
     networks: Vec<lan::Network>,
     nic: usize,
-    peer: Option<Peer>,
-    pin: String,
-    verified: bool,
+    pairing: Option<crate::pairing::Pairing>,
     tx: client::Commands,
     rx: Receiver<Update>,
     busy: bool,
@@ -121,8 +119,11 @@ impl App {
             return;
         }
         let server = self.views[0].server.clone();
-        self.views
-            .push(Workspace::new(server, client::Target::Remote(peer, pin)));
+        let computer = server.host_name.clone();
+        self.views.push(Workspace::new(
+            server,
+            client::Target::Remote(peer, pin, computer),
+        ));
         self.selected = self.views.len() - 1;
     }
     fn poll(&mut self, ctx: &Context) {
@@ -145,7 +146,7 @@ impl Workspace {
     fn new(server: Server, target: client::Target) -> Self {
         let remote = match &target {
             client::Target::Local { .. } => None,
-            client::Target::Remote(peer, _) => Some(peer.addr),
+            client::Target::Remote(peer, ..) => Some(peer.addr),
         };
         let (tx, rx) = client::worker(target);
         let networks = if remote.is_none() {
@@ -162,9 +163,7 @@ impl Workspace {
             remote,
             generation: String::new(),
             pending_join: None,
-            peer: None,
-            pin: String::new(),
-            verified: false,
+            pairing: None,
             busy: false,
             unlocking: false,
             address_input: None,
@@ -183,7 +182,10 @@ impl Workspace {
     fn send(&mut self, cmd: Command) {
         if !self.busy {
             self.unlocking = cfg!(target_os = "macos")
-                && matches!(&cmd, Command::Act("on" | "trust" | "certificate", _));
+                && matches!(
+                    &cmd,
+                    Command::Act("on" | "trust" | "certificate" | "expand", _)
+                );
             self.busy = self.tx.send((cmd, self.generation.clone())).is_ok();
             self.notice = None
         }
@@ -268,8 +270,7 @@ impl Workspace {
             }
             title(ui, "附近的电脑");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .checkbox(&mut enabled, RichText::new("自动发现").size(14.))
+                if discovery_switch(ui, &mut enabled)
                     .on_hover_text(
                         "广播本机、发现附近电脑并定期查询已记住的 IP。关闭不影响现有连接。",
                     )
@@ -286,10 +287,13 @@ impl Workspace {
             });
         });
         ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(8., 12.), Sense::hover());
+            ui.painter()
+                .circle_filled(r.center(), 3.5, if enabled { MINT } else { MUTED });
             hint(
                 ui,
                 if enabled {
-                    "发现已开启"
+                    "自动查找中"
                 } else {
                     "已停止广播"
                 },
@@ -331,7 +335,11 @@ impl Workspace {
         } else if failed {
             hint(ui, "发现服务异常，请检查网络权限或重复运行的近传。");
         } else if peers.is_empty() && saved.is_empty() {
-            if self.remote.is_none() && s["address"].is_null() && s["enrollment"].is_null() {
+            if self.remote.is_none()
+                && s["address"].is_null()
+                && s["inviteCollapsed"] != true
+                && s["enrollment"].is_null()
+            {
                 radar(ui);
             }
             hint(ui, "正在搜索… 在同一局域网的电脑上打开近传。");
@@ -358,6 +366,7 @@ impl Workspace {
             let requested = device.requested()
                 && self.remote.is_none()
                 && s["address"].is_null()
+                && s["inviteCollapsed"] != true
                 && s["enrollment"].is_null();
             let open = tabs.iter().flatten().any(|addr| addr.ip() == device.ip);
             let notified = device.notified();
@@ -379,9 +388,7 @@ impl Workspace {
                                 match device.offer {
                                     Offer::Ready(peer) => {
                                         if ui.link("连接").clicked() {
-                                            self.peer = Some(peer);
-                                            self.verified = false;
-                                            self.pin.clear();
+                                            self.pairing = Some(crate::pairing::Pairing::new(peer));
                                         }
                                     }
                                     Offer::Idle if !udp.contains(&device.ip) => {
@@ -504,7 +511,8 @@ impl Workspace {
             }
             return;
         }
-        if s["address"].is_null() {
+        let collapsed = s["inviteCollapsed"] == true;
+        if s["address"].is_null() && !collapsed {
             self.idle(ui);
             return;
         }
@@ -513,7 +521,36 @@ impl Workspace {
         if connected {
             ui.spacing_mut().item_spacing.y = 5.;
         }
-        if let Some(pin) = s["pin"].as_str().filter(|_| !full) {
+        if !full && (!connected && s["pin"].is_string() || collapsed) {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if connected || collapsed {
+                        "配对邀请"
+                    } else {
+                        "等待设备连接"
+                    })
+                    .size(16.)
+                    .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.link(if collapsed { "展开" } else { "收起" }).clicked() {
+                        self.act(if collapsed { "expand" } else { "collapse" }, "");
+                    }
+                });
+            });
+        }
+        if collapsed && !full {
+            self.qr = None;
+            if s["pin"].is_null() {
+                hint(ui, "邀请已失效，展开时重新生成");
+            } else if connected {
+                if ui.link("暂停配对").clicked() {
+                    self.act("pause", "")
+                }
+            } else {
+                hint(ui, "当前配对码到期前仍可使用");
+            }
+        } else if let Some(pin) = s["pin"].as_str().filter(|_| !full) {
             let address = value(&s["address"]);
             let data = format!("{address}/#{pin}");
             let code = format!("{} {}", &pin[..3], &pin[3..]);
@@ -522,7 +559,13 @@ impl Workspace {
                 ui.horizontal(|ui| {
                     self.qr(ui, data, side);
                     ui.vertical(|ui| {
-                        hint(ui, "配对码");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = 22.;
+                            hint(ui, "配对码");
+                            if ui.link("收起").clicked() {
+                                self.act("collapse", "");
+                            }
+                        });
                         ui.label(mono(code).size(20.).strong());
                         if ui.link("复制地址").clicked() {
                             ui.ctx().copy_text(address.to_owned());
@@ -534,7 +577,6 @@ impl Workspace {
                     });
                 });
             } else {
-                title(ui, "等待设备连接");
                 hint(ui, "手机扫码，电脑输入下方配对码");
                 ui.vertical_centered(|ui| {
                     self.qr(ui, data, 182.);
@@ -1087,49 +1129,16 @@ impl Workspace {
                 self.import(Input::Paths(paths))
             }
         }
-        if let Some(peer) = self.peer.clone()
-            && Modal::new(Id::new("peer"))
-                .frame(panel())
-                .show(ctx, |ui| {
-                    ui.set_width(360.);
-                    title(ui, &format!("连接 {} · {}", peer.platform, peer.addr.ip()));
-                    hint(ui, "核对主机上的证书指纹前 12 位，确认一致再输入配对码。");
-                    ui.label(
-                        RichText::new(&peer.fingerprint()[..12])
-                            .monospace()
-                            .size(23.)
-                            .color(ICE),
-                    );
-                    ui.checkbox(&mut self.verified, "指纹一致");
-                    ui.add(
-                        TextEdit::singleline(&mut self.pin)
-                            .char_limit(6)
-                            .hint_text("6 位配对码"),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.verified
-                                    && self.pin.len() == 6
-                                    && self.pin.bytes().all(|c| c.is_ascii_digit()),
-                                Button::new("申请连接"),
-                            )
-                            .clicked()
-                        {
-                            self.peer = None;
-                            let pin = std::mem::take(&mut self.pin);
-                            self.pending_join = Some((peer, pin))
-                        }
-                        if ui.button("取消").clicked() {
-                            self.peer = None;
-                            self.pin.clear()
-                        }
-                    });
-                })
-                .should_close()
-        {
-            self.peer = None;
-            self.pin.clear()
+        if let Some(dialog) = &mut self.pairing {
+            use crate::pairing::Decision;
+            match dialog.show(ctx) {
+                Decision::Pending => (),
+                Decision::Cancel => self.pairing = None,
+                Decision::Connect(peer, pin) => {
+                    self.pairing = None;
+                    self.pending_join = Some((peer, pin));
+                }
+            }
         }
         if let Some((id, name)) = &mut self.rename {
             let mut save = false;
@@ -1223,17 +1232,27 @@ impl App {
                     let id = value(&request["id"]);
                     ui.push_id(id, |ui| {
                         ui.horizontal(|ui| {
-                            icon(ui, Icon::Nodes, MINT);
-                            let label = format!(
-                                "{} · {} 请求连接本机",
-                                value(&request["name"]),
-                                value(&request["ip"])
+                            let kind = value(&request["kind"]);
+                            icon(
+                                ui,
+                                if matches!(kind, "Mac" | "Windows" | "Linux") {
+                                    Icon::Screen
+                                } else {
+                                    Icon::Phone
+                                },
+                                MINT,
                             );
-                            ui.add_sized(
-                                [ui.available_width() - 345., 34.],
-                                Label::new(&label).truncate(),
-                            )
-                            .on_hover_text(&label);
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 355.).max(130.));
+                                ui.spacing_mut().item_spacing.y = 3.;
+                                let name = value(&request["name"]);
+                                ui.add(Label::new(RichText::new(name).strong()).truncate())
+                                    .on_hover_text(name);
+                                hint(
+                                    ui,
+                                    format!("{}  ·  {}  请求连接本机", kind, value(&request["ip"])),
+                                );
+                            });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if action(ui, "允许连接", true) {
                                     decision = Some((id, true));
@@ -1302,6 +1321,8 @@ impl App {
                             )
                         } else if s["connected"] == true {
                             (format!("已连接 {} 台", items(&s["devices"]).len()), MINT)
+                        } else if s["inviteCollapsed"] == true && s["pin"].is_null() {
+                            ("邀请已过期".into(), MUTED)
                         } else if s["pin"].is_string() {
                             ("等待配对".into(), ICE)
                         } else if s["waiting"] == true {
@@ -1470,7 +1491,7 @@ impl Workspace {
         let modal = self.address_input.is_some()
             || self.rename.is_some()
             || self.confirm.is_some()
-            || self.peer.is_some()
+            || self.pairing.is_some()
             || self.draft.picker.is_some();
         let paste = ctx.input(|i| paste_gesture(&i.events, &mut self.draft.paste_seen));
         if !modal && !self.busy && self.draft.loading.is_none() {
@@ -1702,6 +1723,8 @@ mod tests {
             "approval missing in local view"
         );
         assert!(locate(&home, code).is_some());
+        assert!(locate(&home, "LanBridge Test").is_some());
+        assert!(locate(&home, "请求连接本机").is_some());
         app.views.push(guest);
         app.selected = 1;
         let remote = frame(&mut app, vec![]);
@@ -1874,7 +1897,7 @@ mod tests {
             }
         }
         app.selected = 0;
-        // Use the real checkbox with an active phone and two desktop connections.
+        // Use the discovery switch with an active phone and two desktop connections.
         for enabled in [false, true] {
             let frame = ctx.run(RawInput::default(), |ctx| app.show(ctx));
             let pos = frame
@@ -1916,6 +1939,23 @@ mod tests {
             assert_eq!(stopped, !enabled);
             assert!(app.views[0].qr.is_some());
             assert!(app.views.iter().all(|v| v.state["connected"] == true));
+        }
+        let original = app.views[0].state["pin"].clone();
+        for (op, folded) in [("collapse", true), ("expand", false)] {
+            app.views[0].act(op, "");
+            until(&mut app, &ctx, |a| {
+                a.views[0].state["inviteCollapsed"] == folded && !a.views[0].busy
+            });
+            let frame = ctx.run(RawInput::default(), |ctx| app.show(ctx));
+            let text = if folded { "展开" } else { "收起" };
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()==text))
+            );
+            assert_eq!(app.views[0].qr.is_some(), !folded);
+            assert!(app.views[0].state["pin"] == original);
         }
         for (op, shown) in [("pause", false), ("invite", true)] {
             app.views[0].act(op, "");

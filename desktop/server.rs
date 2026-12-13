@@ -139,9 +139,17 @@ impl Server {
             self.room.lock().unwrap().clear();
             return Ok(());
         }
+        let resume = if op == "expand" {
+            let Some(saved) = self.room.lock().unwrap().expand()? else {
+                return Ok(());
+            };
+            Some(saved)
+        } else {
+            None
+        };
         let net = lan::networks(self.test)
             .into_iter()
-            .find(|n| n.ip.to_string() == ip)
+            .find(|n| resume.map_or_else(|| n.ip.to_string() == ip, |saved| n.ip == saved))
             .context("找不到网卡，请刷新")?;
         let addr = net.ip;
         let test = self.test;

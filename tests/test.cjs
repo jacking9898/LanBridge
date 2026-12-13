@@ -140,6 +140,19 @@ async function main(){
  assert.equal(await fetch(cerUrl).then(r=>r.status).catch(()=>0),0);
  const base=await admin.innerText('#addr'),pin=await admin.innerText('#pin');
  const before=await admin.textContent('#fp');
+ const fold=async()=>{
+  await admin.click('#foldInvite');
+  await admin.waitForSelector('#qr',{state:'hidden'});
+  assert.equal(await admin.getAttribute('#foldInvite','aria-expanded'),'false');
+  for(const id of ['#pin','#addr','#fp'])assert.equal(await admin.textContent(id),'');
+  await admin.click('#foldInvite');
+  await admin.waitForSelector('#qr');
+  assert.equal(await admin.getAttribute('#foldInvite','aria-expanded'),'true');
+  assert.equal(await admin.innerText('#addr'),base);
+ };
+ await fold();
+ assert.equal(await admin.innerText('#pin'),pin);
+ console.log('PASS fold invitation and restore unexpired QR and address');
  await admin.waitForFunction(()=>/^4:5[0-7]/.test(document.querySelector('#time').textContent));
  await admin.click('#renew');
  await admin.waitForFunction(()=>/^(5:00|4:59)/.test(document.querySelector('#time').textContent));
@@ -218,6 +231,9 @@ async function main(){
  assert.equal(await phone.innerText('#hostName'),'LanBridge Test');
  assert.equal(await phone.innerText('#hostIp'),new URL(base).hostname);
  assert.equal(await admin.isVisible('#hostInfo'),false);
+ await fold();
+ assert.equal(await admin.innerText('#pin'),pin2);
+ assert.equal(await phone.isVisible('#foldInvite'),false);
  console.log('PASS paired phone shows host name and host IP');
  assert.equal(await phone.evaluate(async()=>{
   const response=await fetch('/api/state',{method:'POST',headers:{'X-Session':sessionStorage.getItem('key')}});
@@ -351,6 +367,25 @@ async function main(){
  assert.notEqual(await validate(base2),leafFingerprint);
  console.log('PASS trusted identity reused after ending and reopening sharing');
  assert.equal(await probe(base2,'state',old),403);
+ const macGuest=await newTab(false);
+ await macGuest.goto(base2);
+ const macName='工作室的 MacBook Pro · 测试';
+ const initialCode=await admin.innerText('#pin');
+ const status=await macGuest.evaluate(async([code,computer])=>{
+  const res=await fetch('/api/join',{method:'POST',headers:{
+   'X-Value':code,'X-Device':'Mac','X-LanBridge-Desktop':'1',
+   'X-LanBridge-Computer':encodeURIComponent(computer)
+  }});
+  return res.status;
+ },[initialCode,macName]);
+ assert.equal(status,200);
+ await admin.locator('.request').getByText(macName,{exact:true}).waitFor();
+ assert.equal(await admin.locator('.request small').innerText(),'127.0.0.1');
+ assert.ok(!(await admin.innerText('#recent')).includes(macName));
+ await admin.click('.reject');
+ await admin.waitForFunction(code=>document.getElementById('pin').innerText!==code,initialCode);
+ await macGuest.close();
+ console.log('PASS host sees native Mac name and IP before approval');
  await phone.goto(base2+'/#'+await admin.innerText('#pin'));
  await admin.click('.allow');
  await phone.waitForSelector('#active');

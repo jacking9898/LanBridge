@@ -66,7 +66,7 @@ impl Api {
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(10))
     }
-    fn connect(peer: Peer, pin: &str) -> Result<Self> {
+    fn connect(peer: Peer, pin: &str, computer: Option<&str>) -> Result<Self> {
         // The user compares the root fingerprint before joining. Only this
         // client trusts it; the OS trust store is never modified.
         let client = Self::client()
@@ -80,12 +80,14 @@ impl Api {
             token: String::new(),
         };
         let name = if cfg!(windows) { "Windows" } else { "Mac" };
-        let result = json(
-            api.post("join", pin)
-                .header("X-Device", name)
-                .header("X-LanBridge-Desktop", "1")
-                .send()?,
-        )?;
+        let mut request = api
+            .post("join", pin)
+            .header("X-Device", name)
+            .header("X-LanBridge-Desktop", "1");
+        if let Some(name) = computer {
+            request = request.header("X-LanBridge-Computer", encode(name));
+        }
+        let result = json(request.send()?)?;
         let token = result["token"].as_str().context("配对响应异常")?;
         ensure!(
             token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -192,7 +194,7 @@ impl Api {
 // the host or to another guest when a network connection disappears.
 pub enum Target {
     Local { origin: String, token: String },
-    Remote(Peer, String),
+    Remote(Peer, String, Option<String>),
 }
 pub type Commands = Sender<(Command, String)>;
 pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
@@ -209,7 +211,7 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
                     token,
                 })
                 .map_err(Into::into),
-            Target::Remote(peer, pin) => Api::connect(peer, &pin),
+            Target::Remote(peer, pin, computer) => Api::connect(peer, &pin, computer.as_deref()),
         };
         let api = match api {
             Ok(api) => api,
@@ -270,6 +272,40 @@ mod tests {
     use super::*;
     use crate::server::Server;
     #[test]
+    fn collapsed_invitation_only_refreshes_on_expansion() -> Result<()> {
+        let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
+        let rt = tokio::runtime::Runtime::new()?;
+        let (server, origin) = rt.block_on(Server::start(true))?;
+        let host = Api {
+            client: Api::client().build()?,
+            origin,
+            token: server.admin.clone(),
+        };
+        host.send(Command::Act("on", "127.0.0.1".into()), "")?;
+        let state = host.state()?;
+        let generation = state["generation"].as_str().unwrap();
+        let act = |op| host.send(Command::Act(op, String::new()), generation);
+        assert_eq!(state["inviteCollapsed"], false);
+        act("collapse")?;
+        assert_eq!(host.state()?["inviteCollapsed"], true);
+        act("expand")?;
+        let existing = host.state()?;
+        assert!(existing["pin"] == state["pin"] && existing["address"] == state["address"]);
+        act("collapse")?;
+        server.room.lock().unwrap().invite = std::time::Instant::now();
+        let expired = host.state()?;
+        assert_eq!(expired["inviteCollapsed"], true);
+        assert!(expired["pin"].is_null() && expired["address"].is_null());
+        assert!(server.room.lock().unwrap().session.is_none());
+        act("expand")?;
+        let restarted = host.state()?;
+        assert!(restarted["pin"].is_string() && restarted["address"].is_string());
+        assert_eq!(restarted["inviteCollapsed"], false);
+        assert_ne!(restarted["generation"], state["generation"]);
+        server.shutdown();
+        Ok(())
+    }
+    #[test]
     fn desktop_to_desktop() -> Result<()> {
         let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
         let rt = tokio::runtime::Runtime::new()?;
@@ -302,16 +338,22 @@ mod tests {
         };
         let mut invalid = peer.clone();
         invalid.root[0] ^= 1;
-        assert!(Api::connect(invalid, pin).is_err());
-        let guest = Api::connect(peer, pin)?;
+        assert!(Api::connect(invalid, pin, None).is_err());
+        let computer = "工作室的 MacBook Pro · 研发与设计 (2026)";
+        let guest = Api::connect(peer, pin, Some(computer))?;
         let request = &host.state()?["requests"][0];
+        assert_eq!(request["name"], computer);
         let waiting = guest.state()?;
+        assert!(!waiting.to_string().contains(computer));
         assert_eq!(waiting["code"], request["code"]);
         assert!(waiting.get("hostName").is_none());
         host.send(
             Command::Act("allow", request["id"].as_str().unwrap().into()),
             "",
         )?;
+        assert_eq!(host.state()?["devices"][0]["name"], computer);
+        assert!(!guest.state()?.to_string().contains(computer));
+        assert!(!host.state()?["recent"].to_string().contains(computer));
         host.send(
             Command::Rename(request["id"].as_str().unwrap().into(), "我的电脑".into()),
             "",
@@ -326,6 +368,23 @@ mod tests {
                 .desktop_ip(request["id"].as_str().unwrap())
                 .is_some()
         );
+        let generation = state["generation"].as_str().unwrap();
+        assert!(
+            guest
+                .send(Command::Act("collapse", String::new()), generation)
+                .is_err()
+        );
+        host.send(Command::Act("collapse", String::new()), generation)?;
+        server.room.lock().unwrap().invite = std::time::Instant::now();
+        for _ in 0..3 {
+            let folded = host.state()?;
+            assert!(folded["pin"].is_null() && folded["inviteCollapsed"] == true);
+            assert_eq!(guest.state()?["connected"], true);
+        }
+        host.send(Command::Act("expand", String::new()), generation)?;
+        let reopened = host.state()?;
+        assert!(reopened["pin"].is_string() && reopened["inviteCollapsed"] == false);
+        assert_eq!(reopened["address"], state["address"]);
         guest.send(Command::Rename(String::new(), "客厅电脑".into()), "")?;
         assert_eq!(host.state()?["devices"][0]["name"], "客厅电脑");
         let s = guest.state()?;
