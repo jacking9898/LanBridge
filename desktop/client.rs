@@ -1,4 +1,5 @@
 //! Native client for the same authenticated API used by the browser.
+mod transfer;
 use crate::{
     attachments::{self, Source},
     lan::Peer,
@@ -12,13 +13,13 @@ use reqwest::{
 };
 use serde_json::Value;
 use std::{
-    fs::File,
-    io::{Read, Write},
+    io::Read,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::Duration,
 };
+pub use transfer::Progress;
 
 pub enum Command {
     Act(&'static str, String),
@@ -30,6 +31,7 @@ pub enum Command {
     Save(String, PathBuf, u64),
 }
 pub enum Update {
+    Progress(Progress),
     State(Value),
     Closed(String),
     Done(Result<()>, bool),
@@ -41,6 +43,8 @@ struct Api {
     client: Client,
     origin: String,
     token: String,
+    updates: Option<Sender<Update>>,
+    parts: bool,
 }
 fn checked(response: Response) -> Result<Response> {
     if response.status().is_success() {
@@ -78,6 +82,8 @@ impl Api {
             client,
             origin: format!("https://{}", peer.addr),
             token: String::new(),
+            updates: None,
+            parts: false,
         };
         let name = if cfg!(windows) { "Windows" } else { "Mac" };
         let mut request = api
@@ -106,23 +112,47 @@ impl Api {
     fn state(&self) -> Result<Value> {
         json(self.post("state", "").send()?)
     }
-    fn download(&self, id: &str, size: u64) -> Result<Response> {
+    fn download_from(
+        &self,
+        id: &str,
+        size: u64,
+        offset: u64,
+        generation: &str,
+    ) -> Result<Response> {
         ensure!(size <= LIMIT, "文件过大");
         let form = format!("session={}&id={}", encode(&self.token), encode(id));
-        let response = checked(
-            self.post("download", "")
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .timeout(Duration::from_secs(1800))
-                .body(form)
-                .send()?,
-        )?;
-        ensure!(response.content_length() == Some(size), "下载大小不匹配");
+        let mut request = self
+            .post("download", "")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .timeout(Duration::from_secs(1800))
+            .body(form);
+        if offset > 0 {
+            request = request
+                .header("X-Offset", offset)
+                .header("X-Generation", generation);
+        }
+        let response = checked(request.send()?)?;
+        if offset > 0 {
+            ensure!(
+                response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    && response
+                        .headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(&format!("bytes {offset}-{}/{}", size - 1, size)),
+                "续传位置不匹配"
+            );
+        }
+        ensure!(
+            response.content_length() == Some(size - offset),
+            "下载大小不匹配"
+        );
         Ok(response)
     }
     fn copy_image(&self, id: &str, size: u64) -> Result<eframe::egui::ColorImage> {
         ensure!(size <= attachments::MAX_COPY, "图片过大，请另存为文件");
         let mut bytes = Vec::new();
-        self.download(id, size)?
+        self.download_from(id, size, 0, "")?
             .take(size)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 == size, "图片未传完整");
@@ -150,40 +180,9 @@ impl Api {
             }
             Command::Upload(source, target) => {
                 ensure!(generation == target, "共享会话已变化，请重新确认");
-                let name = source.name();
-                ensure!(room::filename(name), "文件名无效");
-                let body = match &source {
-                    Source::Path(path) => {
-                        let file = File::open(path)?;
-                        let info = file.metadata()?;
-                        ensure!(
-                            info.is_file() && info.len() <= LIMIT,
-                            "请检查文件类型和大小"
-                        );
-                        reqwest::blocking::Body::sized(file, info.len())
-                    }
-                    Source::Clipboard { png, .. } => reqwest::blocking::Body::sized(
-                        std::io::Cursor::new(png.clone()),
-                        png.len() as u64,
-                    ),
-                };
-                checked(
-                    request("send", &encode(name))
-                        .timeout(Duration::from_secs(1800))
-                        .body(body)
-                        .send()?,
-                )?;
+                self.upload(source, generation)?;
             }
-            Command::Save(id, path, size) => {
-                let response = self.download(&id, size)?;
-                let mut tmp =
-                    tempfile::NamedTempFile::new_in(path.parent().context("请选择保存目录")?)?;
-                let n = std::io::copy(&mut response.take(size), &mut tmp)?;
-                ensure!(n == size, "文件未传完整");
-                tmp.flush()?;
-                tmp.persist_noclobber(path)
-                    .context("无法保存，请选择未占用的文件名")?;
-            }
+            Command::Save(id, path, size) => self.save(&id, &path, size, generation)?,
             _ => bail!("无效操作"),
         }
         Ok(())
@@ -209,22 +208,26 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
                     client,
                     origin,
                     token,
+                    updates: None,
+                    parts: false,
                 })
                 .map_err(Into::into),
             Target::Remote(peer, pin, computer) => Api::connect(peer, &pin, computer.as_deref()),
         };
-        let api = match api {
+        let mut api = match api {
             Ok(api) => api,
             Err(error) => {
                 let _ = output.send(Update::Closed(format!("连接失败：{error}")));
                 return;
             }
         };
+        api.updates = Some(output.clone());
         let mut failures = 0;
         loop {
             match api.state() {
                 Ok(state) => {
                     failures = 0;
+                    api.parts = state["partSize"] == room::PART;
                     if output.send(Update::State(state)).is_err() {
                         break;
                     }
@@ -280,6 +283,8 @@ mod tests {
             client: Api::client().build()?,
             origin,
             token: server.admin.clone(),
+            updates: None,
+            parts: true,
         };
         host.send(Command::Act("on", "127.0.0.1".into()), "")?;
         let state = host.state()?;
@@ -314,6 +319,8 @@ mod tests {
             client: Api::client().build()?,
             origin,
             token: server.admin.clone(),
+            updates: None,
+            parts: true,
         };
         host.send(Command::Act("on", "127.0.0.1".into()), "")?;
         let state = host.state()?;
@@ -437,6 +444,62 @@ mod tests {
                 .size,
             [2, 2]
         );
+        // Exercise the real HTTPS server, including replay of both acknowledgements.
+        let upload_id = room::secret();
+        let part = |api: &Api, offset: u64, bytes: Vec<u8>, session: &str| {
+            api.post("part", "resume.bin")
+                .header("X-Generation", session)
+                .header("X-Offset", offset)
+                .header("X-Total", room::PART + 3)
+                .header("X-Upload", &upload_id)
+                .body(bytes)
+                .send()
+        };
+        let previous = host.state()?["items"].as_array().unwrap().len();
+        assert!(
+            !part(&guest, room::PART, vec![3; 3], generation)?
+                .status()
+                .is_success()
+        );
+        assert!(
+            !part(&guest, room::PART, vec![3; 3], "stale")?
+                .status()
+                .is_success()
+        );
+        for _ in 0..2 {
+            let ack = json(part(&guest, 0, vec![42; room::PART as usize], generation)?)?;
+            assert_eq!(ack["next"], room::PART);
+            assert_eq!(host.state()?["items"].as_array().unwrap().len(), previous);
+            assert_eq!(host.state()?["incoming"][0]["bytes"], room::PART);
+        }
+        assert!(
+            !part(&host, room::PART, vec![3; 3], generation)?
+                .status()
+                .is_success()
+        );
+        assert!(
+            !part(&guest, room::PART, vec![3; 2], generation)?
+                .status()
+                .is_success()
+        );
+        for _ in 0..2 {
+            let ack = json(part(&guest, room::PART, vec![3; 3], generation)?)?;
+            assert_eq!(ack["next"], room::PART + 3);
+            assert_eq!(
+                host.state()?["items"].as_array().unwrap().len(),
+                previous + 1
+            );
+        }
+        let active = host.state()?;
+        let item_id = active["items"][0]["id"].as_str().unwrap();
+        let mut bytes = vec![];
+        host.download_from(item_id, room::PART + 3, room::PART - 1, generation)?
+            .read_to_end(&mut bytes)?;
+        assert_eq!(bytes, [42, 3, 3, 3]);
+        assert!(
+            host.download_from(item_id, room::PART + 3, 1, "wrong")
+                .is_err()
+        );
         // Host and guest have the same IP in this test. Only the sending
         // session owns an item, even when the host is the receiver.
         let shared = host.state()?;
@@ -452,7 +515,17 @@ mod tests {
             assert!(sender.send(remove(), generation).is_ok());
         }
         assert_eq!(guest.state()?["items"].as_array().unwrap().len(), 0);
+        json(part(&guest, 0, vec![1; room::PART as usize], generation)?)?;
+        guest.send(Command::Act("abort", upload_id.clone()), generation)?;
+        assert!(server.room.lock().unwrap().parts.is_empty());
+        json(part(&guest, 0, vec![1; room::PART as usize], generation)?)?;
+        for p in server.room.lock().unwrap().parts.values_mut() {
+            p.updated -= Duration::from_secs(301);
+        }
+        assert_eq!(host.state()?["incoming"], serde_json::json!([]));
+        json(part(&guest, 0, vec![1; room::PART as usize], generation)?)?;
         host.send(Command::Act("off", String::new()), generation)?;
+        assert!(server.room.lock().unwrap().parts.is_empty());
         assert!(guest.state().is_err());
         server.exit.cancel();
         Ok(())

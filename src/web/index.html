@@ -149,11 +149,16 @@
         <path d="M9 25h64q4 0 3 5l-5 25q-1 4-5 4H16q-4 0-5-4L6 30q-1-5 3-5Z" fill="#3169df" stroke="#72caff" stroke-width="1.5"/>
         <path d="M41 50V34m-7 7 7-7 7 7" stroke="#effaff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-      <b id="dropTitle">选择文件</b><span id="dropNote">支持多选，单个文件最大 4 GB</span>
+      <b id="dropTitle">选择文件</b><span id="dropNote">支持多选，单个文件最大 4 GiB</span>
     </button>
     <input id="picker" type="file" aria-label="选择文件" multiple hidden>
-    <div id="editor" hidden><textarea id="text" maxlength="16000" placeholder="输入或粘贴要传送的文字…" aria-label="要发送的文字"></textarea><div class="spread"><small>最多 16 KB</small><button class="primary" id="sendText">发送文字</button></div></div>
-    <div id="progress" hidden><div class="spread"><span id="filename"></span><button class="plain" id="cancel">取消</button></div><progress aria-label="上传进度" max="100" value="0"></progress></div>
+    <div id="editor" hidden><textarea id="text" maxlength="16000" placeholder="输入或粘贴要传送的文字…" aria-label="要发送的文字"></textarea><div class="spread"><small>最多 16 KiB</small><button class="primary" id="sendText">发送文字</button></div></div>
+    <div id="progress" hidden>
+      <div class="spread"><b id="filename"></b><button class="plain" id="cancel">取消</button></div>
+      <progress aria-label="文件传输进度" max="100" value="0"></progress>
+      <div class="spread stats"><span id="bytes"></span><span id="speed"></span></div>
+    </div>
+    <div id="incoming" hidden></div>
   </section>
   <section class="sheet list">
     <div class="spread"><h2 data-i="tray">共享区 <span id="count">0</span></h2><small>所有已授权设备可见</small></div>
@@ -166,7 +171,9 @@
 </div>
 </main>
 <dialog id="dialog" aria-labelledby="question" aria-describedby="explain">
-<h2 id="question"></h2><p id="explain"></p>
+<h2 id="question"></h2>
+<div id="recallPreview" hidden><b id="recallName"></b><small id="recallSize"></small></div>
+<p id="explain"></p>
 <input type="text" id="nickname" maxlength="24" aria-label="设备名称" hidden>
 <div class="actions"><button class="soft" id="no">取消</button><button class="primary" id="yes">确定</button></div>
 </dialog>

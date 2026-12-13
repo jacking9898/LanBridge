@@ -120,7 +120,20 @@ details p,#active p{margin:10px 0 0}
 .info b{display:block;font-weight:600;white-space:pre-wrap;max-height:160px;overflow:auto}
 .info small{font-size:12px}
 .row .soft{padding:10px 12px}
-#progress{margin-top:14px}
+#progress,.incoming{margin-top:14px;border:1px solid var(--line);padding:12px 14px;border-radius:13px;background:#0b1525}
+#progress progress,.incoming progress{display:block;height:7px;margin:9px 0;accent-color:var(--mint)}
+.stats{flex-wrap:wrap;font:12px/1.5 var(--mono);gap:4px;color:var(--soft)}
+#speed,.incoming small{color:var(--ice);font-variant-numeric:tabular-nums}
+.incoming b,#recallName{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .recall{border:1px solid #593349;background:#271e30;color:var(--red);gap:6px;padding:8px 12px}
+.row .recall:hover{background:#432634}
+dialog.recalling #question::before{content:"↶";display:grid;place-items:center;width:38px;height:38px;color:var(--red);background:#392132;border:1px solid #62354b;border-radius:12px;font:26px/1 var(--mono)}
+#recallPreview{padding:14px;background:var(--bg);border:1px solid var(--line);border-radius:12px;margin:16px 0}
+#recallSize{display:block;margin-top:4px}
+dialog.recalling #yes{background:var(--red);color:#320e21;border-color:transparent;flex:1}
+dialog.recalling #no{width:35%}
+dialog.recalling #explain{font-size:14px;line-height:1.65}
+@media(max-width:540px){.row .recall span{display:none}.row .recall{min-width:44px;padding:9px}}
 #filename{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
 progress{width:100%;height:10px;accent-color:var(--ice)}
 dialog{width:min(400px,90%);color:var(--ink);box-shadow:0 22px 90px #0007}

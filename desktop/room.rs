@@ -14,6 +14,8 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub const LIMIT: u64 = 4 << 30;
+pub const PART: u64 = 4 << 20;
+pub const IO_BUFFER: usize = 512 << 10;
 pub const CAP: usize = 3;
 pub fn secret() -> String {
     let mut bytes = [0; 32];
@@ -52,7 +54,21 @@ impl Device {
         &self.name
     }
 }
+// One unfinished upload per sender, scoped to this room generation.
+// Only complete parts advance offset. A missing response can safely be retried.
+pub struct PartialUpload {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub file: Arc<File>,
+    pub offset: u64,
+    pub busy: bool,
+    pub started: Instant,
+    pub updated: Instant,
+}
+
 pub struct Item {
+    pub upload: Option<String>,
     pub id: String,
     pub owner: String,
     pub name: String,
@@ -81,6 +97,7 @@ pub struct Room {
     pub pending: Vec<Device>,
     pub devices: Vec<Device>,
     pub items: Vec<Item>,
+    pub parts: HashMap<String, PartialUpload>,
     pub writing: HashMap<String, u64>,
     pub expiry: Instant,
     pub invite: Instant,
@@ -112,6 +129,7 @@ impl Room {
             devices: vec![],
             items: vec![],
             writing: HashMap::new(),
+            parts: HashMap::new(),
             expiry: Instant::now(),
             invite: Instant::now(),
             collapsed: false,
@@ -177,11 +195,14 @@ impl Room {
         self.pending.clear();
         self.attempts.clear();
         self.writing.clear();
+        self.parts.clear();
         self.mark = None;
         self.serial = 0;
     }
     pub fn tick(&mut self) {
         self.pending.retain(|d| d.end > Instant::now());
+        self.parts
+            .retain(|_, p| p.busy || p.updated.elapsed() < Duration::from_secs(300));
         if self.session.is_none() {
             return;
         }
@@ -445,6 +466,7 @@ impl Room {
                     .ok_or("已断开")?;
                 self.devices.remove(index).cancel.cancel();
                 self.items.retain(|i| i.owner != target);
+                self.parts.remove(target);
                 if self.devices.is_empty() {
                     let old = self.session.take();
                     self.clear();
@@ -484,6 +506,16 @@ impl Room {
         }
         Ok(())
     }
+    pub fn has_capacity(&self, size: u64) -> bool {
+        let held =
+            self.parts.values().map(|p| p.size).sum::<u64>() + self.writing.values().sum::<u64>();
+        self.items.len() + self.writing.len() + self.parts.len() < 100
+            && self.items.iter().map(|i| i.size).sum::<u64>() + held + size <= 2 * LIMIT
+    }
+    pub fn required_space(&self, size: u64) -> u64 {
+        size + self.writing.values().sum::<u64>()
+            + self.parts.values().map(|p| p.size - p.offset).sum::<u64>()
+    }
     pub fn requests(&self) -> Vec<Value> {
         self.pending
             .iter()
@@ -519,7 +551,17 @@ impl Room {
             "sender":name(&i.owner),"mine":i.owner==who})
             })
             .collect();
-        json!({"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
+        let incoming: Vec<_> = self
+            .parts
+            .iter()
+            .filter(|(id, _)| host && id.as_str() != "host")
+            .map(|(id, p)| {
+                let seconds = p.started.elapsed().as_secs_f64().max(0.001);
+                json!({"name":p.name,"sender":name(id),"bytes":p.offset,"total":p.size,
+                "speed":if p.updated.elapsed().as_secs()>5{0.0}else{p.offset as f64/seconds}})
+            })
+            .collect();
+        json!({"partSize":PART,"incoming":incoming,"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
             "generation":self.generation,"inviteCollapsed":host && self.collapsed,"pin":host.then_some(&self.pin),"requests":requests,
             "recent":host.then_some(&self.recent),"logPath":(host&&!self.log_failed).then_some(&self.log),
             "inviteSeconds":left(self.invite),"seconds":left(self.expiry),"setupSeconds":left(self.invite),

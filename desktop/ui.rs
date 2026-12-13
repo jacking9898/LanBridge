@@ -1,3 +1,4 @@
+mod transfer;
 use crate::{
     attachments::{self, Import, Input, Source},
     picker::Picker,
@@ -46,6 +47,7 @@ struct Workspace {
     pairing: Option<crate::pairing::Pairing>,
     tx: client::Commands,
     rx: Receiver<Update>,
+    transfer: Option<(client::Progress, Instant)>,
     busy: bool,
     unlocking: bool,
     address_input: Option<String>,
@@ -90,7 +92,7 @@ fn value(s: &Value) -> &str {
 }
 pub fn size(n: u64) -> String {
     let mut v = n as f64;
-    for unit in ["B", "KB", "MB", "GB"] {
+    for unit in ["B", "KiB", "MiB", "GiB"] {
         if v < 1024. {
             return format!("{v:.1} {unit}");
         }
@@ -164,6 +166,7 @@ impl Workspace {
             generation: String::new(),
             pending_join: None,
             pairing: None,
+            transfer: None,
             busy: false,
             unlocking: false,
             address_input: None,
@@ -181,6 +184,7 @@ impl Workspace {
     }
     fn send(&mut self, cmd: Command) {
         if !self.busy {
+            self.transfer = None;
             self.unlocking = cfg!(target_os = "macos")
                 && matches!(
                     &cmd,
@@ -697,7 +701,7 @@ impl Workspace {
             {
                 // Leave the original egui paste event to TextEdit.
                 if t.len() > 16384 {
-                    self.tell("文字不能超过 16 KB");
+                    self.tell("文字不能超过 16 KiB");
                     ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Paste(_))))
                 }
             }
@@ -712,7 +716,7 @@ impl Workspace {
         match import {
             Import::Text(s) => {
                 if self.message.len() + s.len() > 16384 {
-                    self.tell("文字不能超过 16 KB");
+                    self.tell("文字不能超过 16 KiB");
                     return;
                 }
                 self.message.push_str(&s);
@@ -786,7 +790,7 @@ impl Workspace {
                     hint(
                         ui,
                         if self.draft.text {
-                            "最多 16 KB"
+                            "最多 16 KiB"
                         } else {
                             "单文件最大 4 GiB"
                         },
@@ -1007,7 +1011,7 @@ impl Workspace {
                     let copy = attachments::picture(name) && len <= attachments::MAX_COPY;
                     let remove = item["mine"] == true;
                     let actions =
-                        90. + if copy { 100. } else { 0. } + if remove { 70. } else { 0. };
+                        108. + if copy { 118. } else { 0. } + if remove { 86. } else { 0. };
                     ui.vertical(|ui| {
                         ui.set_width((ui.available_width() - actions).max(100.));
                         ui.spacing_mut().item_spacing.y = 4.;
@@ -1020,26 +1024,26 @@ impl Workspace {
                         hint(ui, format!("{}  ·  {}", value(&item["sender"]), size(len)));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if remove && ui.button("撤回").clicked() {
+                        if remove && transfer::item_action(ui, Icon::Undo, "撤回") {
                             self.confirm = Some((
                                 "从所有设备的共享区撤回这条内容？",
                                 Command::Act("remove", id.to_owned()),
                             ))
                         }
                         if let Some(text) = text {
-                            if action(ui, "复制", false) {
+                            if transfer::item_action(ui, Icon::Copy, "复制") {
                                 ui.ctx().copy_text(text.to_owned());
                                 self.tell("已复制文字")
                             }
                         } else {
-                            if action(ui, "另存为", false)
+                            if transfer::item_action(ui, Icon::Download, "另存为")
                                 && crate::room::filename(name)
                                 && let Some(path) =
                                     rfd::FileDialog::new().set_file_name(name).save_file()
                             {
                                 self.send(Command::Save(id.to_owned(), path, len))
                             }
-                            if copy && action(ui, "复制图片", false) {
+                            if copy && transfer::item_action(ui, Icon::Copy, "复制图片") {
                                 self.send(Command::CopyImage(id.to_owned(), len))
                             }
                         }
@@ -1058,7 +1062,7 @@ impl Workspace {
             self.tell("无法移除该地址");
         }
     }
-    fn dialogs(&mut self, ctx: &Context) {
+    fn dialogs(&mut self, ctx: &Context, s: &Value) {
         if let Some(input) = &mut self.address_input {
             let mut close = false;
             let enabled = self.server.known.lock().unwrap().enabled();
@@ -1173,28 +1177,7 @@ impl Workspace {
                 self.send(cmd);
             }
         }
-        if let Some((question, _)) = &self.confirm {
-            let question = *question;
-            if Modal::new(Id::new("confirm"))
-                .frame(panel())
-                .show(ctx, |ui| {
-                    title(ui, question);
-                    ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            self.confirm = None
-                        }
-                        if action(ui, "确认", true)
-                            && let Some((_, cmd)) = self.confirm.take()
-                        {
-                            self.send(cmd)
-                        }
-                    });
-                })
-                .should_close()
-            {
-                self.confirm = None
-            }
-        }
+        self.confirmation(ctx, s);
     }
 }
 impl eframe::App for App {
@@ -1411,6 +1394,7 @@ impl Workspace {
                             self.draft.loading = None;
                             self.draft.picker = None;
                         }
+                        self.transfer = None;
                         self.confirm = None;
                         self.rename = None;
                         self.qr = None;
@@ -1437,6 +1421,7 @@ impl Workspace {
                     self.generation = value(&s["generation"]).to_owned();
                     self.state = s;
                 }
+                Update::Progress(progress) => self.transfer = Some((progress, Instant::now())),
                 Update::Notice(msg) => self.tell(msg),
                 Update::Image(img) => {
                     ctx.copy_image(img);
@@ -1456,6 +1441,7 @@ impl Workspace {
                         }
                         Err(e) => {
                             self.draft.sending = None;
+                            self.transfer = None;
                             self.tell(e.to_string())
                         }
                     }
@@ -1515,7 +1501,7 @@ impl Workspace {
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(24, 5)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if self.busy {
+                    if self.busy && self.transfer.is_none() {
                         ui.spinner();
                         hint(
                             ui,
@@ -1542,6 +1528,7 @@ impl Workspace {
                     });
                 });
             });
+        self.transfers(ctx, &s);
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(20, 4)))
             .show(ctx, |ui| {
@@ -1582,7 +1569,7 @@ impl Workspace {
                     });
                 });
             });
-        self.dialogs(ctx);
+        self.dialogs(ctx, &s);
         self.state = s;
     }
 }
@@ -1694,7 +1681,7 @@ mod tests {
                 if let Shape::Text(t) = &s.shape
                     && t.galley.text().contains(label)
                 {
-                    let pos = t.pos + t.galley.size() / 2.;
+                    let pos = t.pos + t.galley.rect.center().to_vec2();
                     if s.clip_rect.contains(pos) {
                         return Some(pos);
                     }
@@ -1765,6 +1752,58 @@ mod tests {
             assert!(locate(&output, "guest message").is_some());
             assert_eq!(locate(&output, "撤回").is_some(), index == 1);
         }
+        let click = |app: &mut App, label: &str| {
+            for _ in 0..3 {
+                frame(app, vec![]);
+            }
+            let pos = locate(&frame(app, vec![]), label).expect("visible action");
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app, "撤回");
+        frame(&mut app, vec![]);
+        let modal = frame(&mut app, vec![]);
+        assert!(locate(&modal, "撤回文字").is_some());
+        assert!(locate(&modal, "已保存的副本").is_some());
+        click(&mut app, "取消");
+        assert!(app.views[1].confirm.is_none());
+        assert_eq!(items(&web_state()?["items"]).len(), 1);
+        click(&mut app, "撤回");
+        click(&mut app, "确认撤回");
+        wait(&mut app, |a| {
+            a.views.iter().all(|v| items(&v.state["items"]).is_empty())
+        });
+        let progress = client::Progress {
+            name: "演示素材.zip".into(),
+            saving: false,
+            total: 500_000_000,
+            bytes: 310_000_000,
+            speed: 38_000_000.,
+            retry: 0,
+            finished: false,
+            cancel: Default::default(),
+        };
+        let cancel = progress.cancel.clone();
+        app.views[1].transfer = Some((progress, Instant::now()));
+        app.views[1].busy = true;
+        let transfer = frame(&mut app, vec![]);
+        for label in ["38.0 MB/s", "还需约 0:05", "62%", "演示素材.zip"] {
+            assert!(locate(&transfer, label).is_some(), "{label}");
+        }
+        click(&mut app, "取消");
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
         host.shutdown();
         Ok(())
     }
@@ -1907,7 +1946,7 @@ mod tests {
                     if let Shape::Text(t) = &s.shape
                         && t.galley.text() == "自动发现"
                     {
-                        let p = t.pos + t.galley.size() / 2.;
+                        let p = t.pos + t.galley.rect.center().to_vec2();
                         assert!(s.clip_rect.contains(p));
                         return Some(p);
                     }

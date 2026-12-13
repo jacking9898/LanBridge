@@ -1,3 +1,4 @@
+mod parts;
 use crate::{
     identity, lan,
     room::{self, Item, LIMIT},
@@ -269,6 +270,7 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         }
     }
     let length = h("content-length").parse::<u64>().ok();
+    let mut lease = None;
     let (owner, cancel, len, name) = {
         let mut r = server.room.lock().unwrap();
         r.tick();
@@ -339,32 +341,60 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         }
         if op == "download" {
             let item = r.items.iter().find(|i| i.id == value).ok_or(MISSING)?;
-            let file = item
+            let mut file = item
                 .file
                 .as_ref()
                 .ok_or(MISSING)?
                 .reopen()
                 .map_err(|_| MISSING)?;
             let cancel = r.cancellation(&owner).ok_or(DENY)?;
-            let file_stream = ReaderStream::with_capacity(tokio::fs::File::from_std(file), 131072);
+            let mut offset = 0;
+            if !h("x-offset").is_empty() {
+                use std::io::{Seek, SeekFrom};
+                offset = h("x-offset").parse::<u64>().map_err(|_| BAD)?;
+                if offset >= item.size || generation != r.generation {
+                    return Err(BAD);
+                }
+                file.seek(SeekFrom::Start(offset)).map_err(|_| DISK)?;
+            }
+            let file_stream =
+                ReaderStream::with_capacity(tokio::fs::File::from_std(file), room::IO_BUFFER);
             let content = Body::from_stream(file_stream.take_until(cancel.cancelled_owned()));
             let disp = format!(
                 "attachment; filename*=UTF-8''{}",
                 utf8_percent_encode(&item.name, NON_ALPHANUMERIC)
             );
-            let response = (
+            let mut response = (
                 [
                     (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
                     (header::CONTENT_DISPOSITION, disp),
-                    (header::CONTENT_LENGTH, item.size.to_string()),
+                    (header::CONTENT_LENGTH, (item.size - offset).to_string()),
                 ],
                 content,
             )
                 .into_response();
+            if offset > 0 {
+                *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                response.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!(
+                        "bytes {offset}-{}/{}",
+                        item.size - 1,
+                        item.size
+                    ))
+                    .map_err(|_| BAD)?,
+                );
+            }
             r.touch();
             return Ok(response);
         }
-        if !matches!(op, "send" | "text") {
+        if op == "abort" && r.generation == generation {
+            if r.parts.get(&owner).is_some_and(|p| p.id == value) {
+                r.parts.remove(&owner);
+            }
+            return Ok(().into_response());
+        }
+        if !matches!(op, "send" | "text" | "part") {
             r.action(&owner, op, value, &decode(h("x-name"))?, generation)
                 .map_err(|e| if op == "rename" { conflicting(e) } else { DENY })?;
             return Ok(().into_response());
@@ -384,22 +414,31 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         if !room::filename(&name) {
             return Err((StatusCode::BAD_REQUEST, "请修改文件名后重试"));
         }
-        if r.items.len() + r.writing.len() >= 100
-            || r.items.iter().map(|i| i.size).sum::<u64>() + r.writing.values().sum::<u64>() + len
-                > 2 * LIMIT
-            || r.writing.contains_key(&owner)
-        {
-            return Err(conflicting("共享区已满或本机正在发送"));
-        }
         let cancel = r.cancellation(&owner).ok_or(DENY)?;
-        if op == "send" && !crate::storage::enough_space(len + r.writing.values().sum::<u64>()) {
-            return Err(DISK);
+        if op == "part" {
+            let part = parts::Part::parse(h("x-upload"), h("x-offset"), h("x-total"), len)?;
+            lease = Some(part.prepare(&mut r, &owner, &name, &server.room)?);
+        } else {
+            if r.writing.contains_key(&owner) || r.parts.get(&owner).is_some_and(|p| p.busy) {
+                return Err(conflicting("本机正在发送"));
+            }
+            if op == "send" {
+                r.parts.remove(&owner);
+            }
+            if !r.has_capacity(len) {
+                return Err(conflicting("共享区已满"));
+            }
+            if op == "send" && !crate::storage::enough_space(r.required_space(len)) {
+                return Err(DISK);
+            }
+            r.writing.insert(owner.clone(), len);
         }
-
-        r.writing.insert(owner.clone(), len);
         r.touch();
         (owner, cancel, len, name)
     };
+    if let Some(part) = lease {
+        return part.receive(stream.unwrap(), cancel).await;
+    }
     let reserve = Reservation {
         room: &server.room,
         owner: &owner,
@@ -416,7 +455,10 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
             return Ok((None, Some(text)));
         }
         let file = tempfile::NamedTempFile::new().map_err(|_| DISK)?;
-        let mut out = tokio::fs::File::from_std(file.reopen().map_err(|_| DISK)?);
+        let mut out = tokio::io::BufWriter::with_capacity(
+            room::IO_BUFFER,
+            tokio::fs::File::from_std(file.reopen().map_err(|_| DISK)?),
+        );
         let mut bytes = body.into_data_stream();
         let mut count = 0;
         while let Some(chunk) = bytes.next().await {
@@ -441,6 +483,7 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
     r.items.insert(
         0,
         Item {
+            upload: None,
             id: room::secret(),
             owner: owner.clone(),
             name,

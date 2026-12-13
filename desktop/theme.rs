@@ -93,6 +93,9 @@ pub enum Icon {
     Phone,
     Back,
     Download,
+    Undo,
+    Copy,
+    Upload,
 }
 pub fn glyph(p: &Painter, center: Pos2, icon: Icon, c: Color32) {
     let at = |x: f32, y: f32| center + vec2(x, y);
@@ -210,6 +213,26 @@ pub fn glyph(p: &Painter, center: Pos2, icon: Icon, c: Color32) {
         }
         Icon::Check => line(&[(-6., 0.), (-2., 5.), (7., -5.)]),
         Icon::Back => line(&[(3., -6.), (-3., 0.), (3., 6.)]),
+        Icon::Undo => {
+            line(&[(-2., -7.), (-8., -2.), (-2., 3.)]);
+            line(&[
+                (-8., -2.),
+                (2., -2.),
+                (5., -1.),
+                (7., 1.),
+                (8., 4.),
+                (8., 7.),
+            ]);
+        }
+        Icon::Copy => {
+            rect(11., 12., 2.);
+            line(&[(-8., 3.), (-8., -8.), (2., -8.)]);
+        }
+        Icon::Upload => {
+            line(&[(0., 4.), (0., -8.)]);
+            line(&[(-5., -3.), (0., -8.), (5., -3.)]);
+            line(&[(-8., 4.), (-8., 8.), (8., 8.), (8., 4.)]);
+        }
         Icon::Download => {
             line(&[(0., -7.), (0., 3.)]);
             line(&[(-4., -1.), (0., 3.), (4., -1.)]);

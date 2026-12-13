@@ -273,6 +273,68 @@ async function main(){
  await recall(phone,'返回.bin').click();await phone.click('#yes');
  await admin.getByText('返回.bin',{exact:true}).waitFor({state:'hidden'});
  console.log('PASS sender-only recall for files and text, host cannot recall incoming items');
+ const partSize=4*1024*1024;
+ const large=Buffer.alloc(2*partSize+27,71);
+ large.fill(72,partSize);large.fill(73,2*partSize);
+ const offsets=[];
+ let lost=false;
+ await phone.route('**/api/part',async route=>{
+  const pos=Number(route.request().headers()['x-offset']);
+  offsets.push(pos);
+  if(pos===partSize&&!lost){
+   lost=true;
+   await route.abort('failed');return;
+  }
+  await route.continue();
+ });
+ await phone.click('#files');
+ await phone.setInputFiles('#picker',{name:'断点测试.bin',mimeType:'application/octet-stream',buffer:large});
+ await phone.waitForFunction(()=>document.getElementById('speed').textContent.includes('重试'));
+ assert.equal(await admin.getByText('断点测试.bin',{exact:true}).count(),0);
+ assert.equal(await phone.locator('#progress progress').getAttribute('value'),'49');
+ await shot(phone,'retry');
+ await phone.getByText('断点测试.bin',{exact:true}).waitFor();
+ await phone.unroute('**/api/part');
+ assert.deepEqual(offsets,[0,partSize,partSize,2*partSize]);
+ const received=admin.locator('.row').filter({hasText:'断点测试.bin'});
+ await received.waitFor();
+ // Exercise streaming and reconnect with a temporary in-memory destination.
+ await admin.evaluate(()=>{
+  const fetchOriginal=window.fetch;
+  window.saveResult={count:0,offsets:[],valid:true};
+  window.showSaveFilePicker=async()=>({createWritable:async()=>({
+   async write(chunk){
+    for(const byte of chunk){
+     if(byte!==71+Math.floor(window.saveResult.count/4194304))window.saveResult.valid=false;
+     window.saveResult.count++;
+    }
+   },async close(){window.saveResult.done=true},async abort(){window.saveResult.failed=true}
+  })});
+  window.fetch=async(input,options)=>{
+   if(input!=='/api/download')return fetchOriginal(input,options);
+   window.saveResult.offsets.push(Number(options.headers['X-Offset']||0));
+   const res=await fetchOriginal(input,options);
+   if(window.saveResult.offsets.length!==1)return res;
+   const reader=res.body.getReader();
+   const {value}=await reader.read();await reader.cancel();
+   return new Response(value,{headers:res.headers,status:res.status});
+  };
+ });
+ await received.getByText('下载').click();
+ await admin.waitForFunction(()=>window.saveResult.done||window.saveResult.failed);
+ const saved=await admin.evaluate(()=>window.saveResult);
+ assert.ok(saved.done&&saved.valid);
+ assert.equal(saved.count,large.length);
+ assert.equal(saved.offsets.length,2);
+ assert.ok(saved.offsets[1]>0);
+ await recall(phone,'断点测试.bin').click();
+ assert.equal(await phone.innerText('#recallName'),'断点测试.bin');
+ await shot(phone,'recall');
+ await phone.click('#no');
+ assert.equal(await received.count(),1);
+ await recall(phone,'断点测试.bin').click();await phone.click('#yes');
+ await received.waitFor({state:'hidden'});
+ console.log('PASS interrupted web upload and streamed download resume, safe recall confirmation');
  const old=await phone.evaluate(()=>sessionStorage.getItem('key'));
  await admin.waitForSelector('#devices .device');
  assert.match(await admin.innerText('#devices'),/iPhone.*[\s\S]*127\.0\.0\.1/);
