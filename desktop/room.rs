@@ -1,3 +1,4 @@
+use crate::seal::{self, Envelope};
 use tempfile::NamedTempFile as File;
 
 use crate::{identity::digest, lan::Network, names};
@@ -33,6 +34,7 @@ fn left(end: Instant) -> u64 {
 }
 
 pub struct Device {
+    key: String,
     id: String,
     token: String,
     name: String,
@@ -58,7 +60,7 @@ impl Device {
 // Only complete parts advance offset. A missing response can safely be retried.
 pub struct PartialUpload {
     pub id: String,
-    pub name: String,
+    pub seal: Envelope,
     pub size: u64,
     pub file: Arc<File>,
     pub offset: u64,
@@ -68,12 +70,10 @@ pub struct PartialUpload {
 }
 
 pub struct Item {
-    pub upload: Option<String>,
+    pub seal: Envelope,
     pub id: String,
     pub owner: String,
-    pub name: String,
     pub size: u64,
-    pub text: Option<String>,
     pub file: Option<Arc<File>>,
 }
 pub struct Session {
@@ -98,7 +98,8 @@ pub struct Room {
     pub devices: Vec<Device>,
     pub items: Vec<Item>,
     pub parts: HashMap<String, PartialUpload>,
-    pub writing: HashMap<String, u64>,
+    pub host_secret: p256::SecretKey,
+    host_key: String,
     pub expiry: Instant,
     pub invite: Instant,
     pub collapsed: bool,
@@ -121,6 +122,7 @@ impl Room {
                 .unwrap_or(std::path::Path::new("."))
                 .to_owned()
         };
+        let host_secret = seal::generate();
         Self {
             session: None,
             generation: secret(),
@@ -128,7 +130,8 @@ impl Room {
             pending: vec![],
             devices: vec![],
             items: vec![],
-            writing: HashMap::new(),
+            host_key: seal::public(&host_secret),
+            host_secret,
             parts: HashMap::new(),
             expiry: Instant::now(),
             invite: Instant::now(),
@@ -194,7 +197,8 @@ impl Room {
         self.pin = None;
         self.pending.clear();
         self.attempts.clear();
-        self.writing.clear();
+        self.host_secret = seal::generate();
+        self.host_key = seal::public(&self.host_secret);
         self.parts.clear();
         self.mark = None;
         self.serial = 0;
@@ -311,6 +315,27 @@ impl Room {
         self.devices[index].network_name = Some(self.unique(label, id));
     }
 
+    pub fn key(&self, who: &str) -> Option<&str> {
+        if who == "host" {
+            Some(&self.host_key)
+        } else {
+            self.devices
+                .iter()
+                .find(|d| d.id == who)
+                .map(|d| d.key.as_str())
+        }
+    }
+    pub fn addressed(&self, who: &str, e: &Envelope) -> bool {
+        self.key(who).is_some_and(|k| e.keys.contains_key(k))
+    }
+    pub fn accepts(&self, who: &str, e: &Envelope) -> bool {
+        self.key(who) == Some(e.from.as_str())
+            && e.valid()
+            && e.keys
+                .keys()
+                .all(|k| k == &self.host_key || self.devices.iter().any(|d| &d.key == k))
+    }
+    #[allow(clippy::too_many_arguments)]
     pub fn join(
         &mut self,
         ip: Ipv4Addr,
@@ -319,6 +344,7 @@ impl Room {
         device_hint: &str,
         nickname: &str,
         desktop: bool,
+        key: &str,
     ) -> Result<Value, &'static str> {
         if self.devices.len() + self.pending.len() >= CAP {
             return Err("3 个接入名额已满");
@@ -336,6 +362,20 @@ impl Room {
         self.attempts.push_back(Instant::now());
         if self.pin.as_deref() != Some(pin) {
             return Err("配对码不正确或已过期");
+        }
+        if seal::parse(key).is_err() {
+            return Err("需要支持加密的新版近传，请升级或刷新页面");
+        }
+        if self.host_key == key
+            || self
+                .devices
+                .iter()
+                .chain(&self.pending)
+                .any(|d| d.key == key)
+            || self.items.iter().any(|i| i.seal.keys.contains_key(key))
+            || self.parts.values().any(|p| p.seal.keys.contains_key(key))
+        {
+            return Err("设备密钥已使用，请重新配对");
         }
         let kind = match device {
             "iPhone" | "iPad" | "Windows" | "Mac" | "Linux" => device,
@@ -365,8 +405,9 @@ impl Room {
             check = code()
         }
         let token = secret();
-        let reply = json!({"token":token,"code":check});
+        let reply = json!({"token":token,"code":check,"seal":1});
         self.pending.push(Device {
+            key: key.to_owned(),
             id: secret(),
             token,
             code: check,
@@ -464,9 +505,12 @@ impl Room {
                     .iter()
                     .position(|d| d.id == target)
                     .ok_or("已断开")?;
-                self.devices.remove(index).cancel.cancel();
+                let gone = self.devices.remove(index);
+                gone.cancel.cancel();
+                let removed = gone.key;
                 self.items.retain(|i| i.owner != target);
-                self.parts.remove(target);
+                self.parts
+                    .retain(|sender, p| sender != target && !p.seal.keys.contains_key(&removed));
                 if self.devices.is_empty() {
                     let old = self.session.take();
                     self.clear();
@@ -507,14 +551,12 @@ impl Room {
         Ok(())
     }
     pub fn has_capacity(&self, size: u64) -> bool {
-        let held =
-            self.parts.values().map(|p| p.size).sum::<u64>() + self.writing.values().sum::<u64>();
-        self.items.len() + self.writing.len() + self.parts.len() < 100
+        let held = self.parts.values().map(|p| p.size).sum::<u64>();
+        self.items.len() + self.parts.len() < 100
             && self.items.iter().map(|i| i.size).sum::<u64>() + held + size <= 2 * LIMIT
     }
     pub fn required_space(&self, size: u64) -> u64 {
-        size + self.writing.values().sum::<u64>()
-            + self.parts.values().map(|p| p.size - p.offset).sum::<u64>()
+        size + self.parts.values().map(|p| p.size - p.offset).sum::<u64>()
     }
     pub fn requests(&self) -> Vec<Value> {
         self.pending
@@ -538,7 +580,7 @@ impl Room {
             .devices
             .iter()
             .map(|d| {
-                json!({"id":host.then_some(&d.id),"mine":who==d.id,
+                json!({"key":d.key,"id":host.then_some(&d.id),"mine":who==d.id,
             "name":d.display(host),"kind":d.kind,"ip":(host||who==d.id).then_some(d.ip)})
             })
             .collect();
@@ -546,22 +588,23 @@ impl Room {
         let items: Vec<_> = self
             .items
             .iter()
+            .filter(|i| self.addressed(who, &i.seal))
             .map(|i| {
-                json!({"name":i.name,"id":i.id,"text":i.text,"size":i.size,
+                json!({"seal":i.seal,"id":i.id,"size":i.size,
             "sender":name(&i.owner),"mine":i.owner==who})
             })
             .collect();
         let incoming: Vec<_> = self
             .parts
             .iter()
-            .filter(|(id, _)| host && id.as_str() != "host")
+            .filter(|(id, p)| id.as_str() != who && self.addressed(who, &p.seal))
             .map(|(id, p)| {
                 let seconds = p.started.elapsed().as_secs_f64().max(0.001);
-                json!({"name":p.name,"sender":name(id),"bytes":p.offset,"total":p.size,
+                json!({"seal":p.seal,"sender":name(id),"bytes":p.offset,"total":p.size,
                 "speed":if p.updated.elapsed().as_secs()>5{0.0}else{p.offset as f64/seconds}})
             })
             .collect();
-        json!({"partSize":PART,"incoming":incoming,"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
+        json!({"seal":1,"hostKey":self.host_key,"ownKey":self.key(who),"partSize":PART,"incoming":incoming,"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
             "generation":self.generation,"inviteCollapsed":host && self.collapsed,"pin":host.then_some(&self.pin),"requests":requests,
             "recent":host.then_some(&self.recent),"logPath":(host&&!self.log_failed).then_some(&self.log),
             "inviteSeconds":left(self.invite),"seconds":left(self.expiry),"setupSeconds":left(self.invite),
@@ -610,7 +653,16 @@ mod tests {
         let ip = Ipv4Addr::LOCALHOST;
         let connect = |r: &mut Room, model: &str, nickname: &str| {
             let pin = r.pin.clone().unwrap();
-            r.join(ip, &pin, "Android", model, nickname, false).unwrap();
+            r.join(
+                ip,
+                &pin,
+                "Android",
+                model,
+                nickname,
+                false,
+                &seal::public(&seal::generate()),
+            )
+            .unwrap();
             let id = r.pending.last().unwrap().id.clone();
             assert!(r.lookup_ip(&id).is_none());
             r.action("host", "allow", &id, "", "").unwrap();

@@ -2,6 +2,7 @@
 //! Keep the write lease inside the blocking task even if the HTTP client goes away.
 use super::{BAD, DENY, DISK, Result, conflicting};
 use crate::room::{self, Item, LIMIT, PART, PartialUpload, Room};
+use crate::seal::{Envelope, TAG};
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -28,11 +29,10 @@ impl Part {
         let total: u64 = total.parse().map_err(|_| BAD)?;
         if id.len() != 64
             || !id.bytes().all(|b| b.is_ascii_hexdigit())
-            || total <= PART
             || total > LIMIT
-            || offset >= total
+            || (offset >= total && (total != 0 || offset != 0))
             || !offset.is_multiple_of(PART)
-            || len != PART.min(total - offset)
+            || len != PART.min(total - offset) + TAG
         {
             return Err(BAD);
         }
@@ -47,20 +47,26 @@ impl Part {
         self,
         r: &mut Room,
         owner: &str,
-        name: &str,
+        seal: Envelope,
         shared: &Arc<Mutex<Room>>,
     ) -> Result<WriteLease> {
         let stale = conflicting("续传位置已失效，请重新发送");
         let busy = (axum::http::StatusCode::LOCKED, "分块正在写入，请稍后重试");
-        if r.writing.contains_key(owner) {
-            return Err(busy);
+        if !r.accepts(owner, &seal)
+            || seal.kind != "file"
+            || seal.id != self.id
+            || seal.size != self.total
+        {
+            return Err(DENY);
         }
         let completed = r
             .items
             .iter()
-            .find(|i| i.owner == owner && i.upload.as_deref() == Some(&self.id));
+            .find(|i| i.owner == owner && i.seal.id == self.id);
         let file = if let Some(item) = completed {
-            if item.name != name || item.size != self.total || self.offset + self.len != self.total
+            if item.seal != seal
+                || item.size != self.total
+                || self.offset + self.len - TAG != self.total
             {
                 return Err(stale);
             }
@@ -92,7 +98,7 @@ impl Part {
                     owner.to_owned(),
                     PartialUpload {
                         id: self.id.clone(),
-                        name: name.to_owned(),
+                        seal: seal.clone(),
                         size: self.total,
                         file: Arc::new(NamedTempFile::new().map_err(|_| DISK)?),
                         offset: 0,
@@ -105,8 +111,8 @@ impl Part {
             let p = r.parts.get_mut(owner).ok_or(stale)?;
             // Accept only the next part or the exact previous offset after a lost ACK.
             if p.size != self.total
-                || p.name != name
-                || (p.offset != self.offset && p.offset != self.offset + self.len)
+                || p.seal != seal
+                || (p.offset != self.offset && p.offset != self.offset + self.len - TAG)
             {
                 return Err(stale);
             }
@@ -148,7 +154,7 @@ impl WriteLease {
     }
     fn commit(&self, bytes: &[u8]) -> Result<u64> {
         let part = &self.part;
-        let next = part.offset + part.len;
+        let next = part.offset + part.len - TAG;
         let Some(file) = &self.file else {
             return Ok(next);
         };
@@ -159,12 +165,13 @@ impl WriteLease {
                 .get(&self.owner)
                 .filter(|p| Arc::ptr_eq(&p.file, file))
                 .ok_or(DENY)?;
-            if p.offset == next {
+            if p.offset == next && next > 0 {
                 return Ok(next);
             }
         }
         let mut out = file.reopen().map_err(|_| DISK)?;
-        out.seek(SeekFrom::Start(part.offset)).map_err(|_| DISK)?;
+        out.seek(SeekFrom::Start(part.offset + TAG * (part.offset / PART)))
+            .map_err(|_| DISK)?;
         out.write_all(bytes).map_err(|_| DISK)?;
         let mut r = self.room.lock().unwrap();
         if r.generation != self.generation || !r.valid(&self.owner) {
@@ -183,12 +190,10 @@ impl WriteLease {
                 0,
                 Item {
                     id: room::secret(),
-                    upload: Some(p.id),
+                    seal: p.seal,
                     owner: self.owner.clone(),
-                    name: p.name,
                     size: p.size,
                     file: Some(p.file),
-                    text: None,
                 },
             );
         }

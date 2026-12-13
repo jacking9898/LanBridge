@@ -1,6 +1,6 @@
 [package]
 name = "lanbridge"
-version = "2.0.0-alpha.11"
+version = "2.0.0-alpha.12"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -47,13 +47,15 @@ x509-parser = "0.18"
 time = "0.3"
 rand = "0.8"
 zeroize = "1"
+aes-gcm = "0.10"
+hkdf = "0.12"
+p256 = { version = "0.13.2", default-features = false, features = ["ecdh", "std"] }
 serde_urlencoded = "0.7"
 webbrowser = "1"
 
 
 [target.'cfg(target_os="macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
-aes-gcm = "0.10"
 libc = "0.2"
 
 

@@ -29,6 +29,7 @@ struct Draft {
     loading: Option<Receiver<anyhow::Result<Import>>>,
     text: bool,
     sending: Option<String>,
+    batch: Vec<String>,
     paste_seen: bool,
 }
 pub struct App {
@@ -37,6 +38,7 @@ pub struct App {
     selected: usize,
 }
 struct Workspace {
+    targets: Vec<String>,
     server: Server,
     generation: String,
     pending_join: Option<(Peer, String)>,
@@ -164,6 +166,7 @@ impl Workspace {
             state: Value::Null,
             remote,
             generation: String::new(),
+            targets: vec![],
             pending_join: None,
             pairing: None,
             transfer: None,
@@ -190,7 +193,15 @@ impl Workspace {
                     &cmd,
                     Command::Act("on" | "trust" | "certificate" | "expand", _)
                 );
-            self.busy = self.tx.send((cmd, self.generation.clone())).is_ok();
+            let targets = if self.draft.sending.is_some() {
+                &self.draft.batch
+            } else {
+                &self.targets
+            };
+            self.busy = self
+                .tx
+                .send((cmd, self.generation.clone(), targets.clone()))
+                .is_ok();
             self.notice = None
         }
     }
@@ -765,7 +776,7 @@ impl Workspace {
         }
     }
     fn composer(&mut self, ui: &mut Ui, s: &Value) {
-        let active = s["connected"] == true || s["pin"].is_string();
+        let recipients = items(&s["recipients"]);
         let loading = self.draft.loading.is_some();
         let queue = self.draft.queue.len();
         ui.horizontal(|ui| {
@@ -784,6 +795,30 @@ impl Workspace {
                 });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !recipients.is_empty() {
+                    ui.menu_button(
+                        RichText::new("核对设备密钥").size(13.).color(ICE),
+                        |ui| {
+                            ui.set_max_width(360.);
+                            hint(ui, "与对方屏幕上的「本机」核对。不一致时请勿发送。");
+                            let mut show = |name: &str, key: &str| {
+                                let hash = crate::identity::digest(key.as_bytes());
+                                let code = (0..6)
+                                    .map(|n| &hash[4 * n..4 * n + 4])
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(name).size(13.));
+                                    ui.label(mono(code).size(13.));
+                                });
+                            };
+                            show("本机", value(&s["ownKey"]));
+                            for d in recipients {
+                                show(value(&d["name"]), value(&d["key"]));
+                            }
+                        },
+                    );
+                }
                 if loading {
                     ui.spinner();
                 } else {
@@ -798,11 +833,62 @@ impl Workspace {
                 }
             });
         });
+        if !recipients.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                hint(ui, "加密发送给");
+                ui.add_enabled_ui(self.draft.sending.is_none(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for d in recipients {
+                            let key = value(&d["key"]);
+                            let label = value(&d["name"]);
+                            let short = if label.chars().count() > 14 {
+                                format!("{}…", label.chars().take(13).collect::<String>())
+                            } else {
+                                label.to_owned()
+                            };
+                            let selected = self.targets.iter().any(|k| k == key);
+                            let button = Button::new(
+                                RichText::new(if selected {
+                                    format!("✓ {short}")
+                                } else {
+                                    short
+                                })
+                                .size(14.)
+                                .color(if selected {
+                                    MINT
+                                } else {
+                                    MUTED
+                                }),
+                            )
+                            .selected(selected)
+                            .corner_radius(9.)
+                            .min_size(vec2(48., 32.))
+                            .stroke(Stroke::new(1., if selected { MINT } else { LINE }));
+                            if ui.add(button).on_hover_text(label).clicked() {
+                                if selected {
+                                    self.targets.retain(|k| k != key);
+                                } else {
+                                    self.targets.push(key.to_owned());
+                                }
+                            }
+                        }
+                        if recipients.len() > 1 && ui.link("全选").clicked() {
+                            self.targets = recipients
+                                .iter()
+                                .map(|d| value(&d["key"]).to_owned())
+                                .collect();
+                        }
+                    });
+                });
+            });
+        }
+        let active = s["connected"] == true && !self.targets.is_empty();
         ui.add_space(3.);
         if self.draft.text {
             let field = TextEdit::multiline(&mut self.message)
                 .id(Id::new(("composer", self.remote, &self.generation)))
-                .desired_rows(7)
+                .desired_rows(6)
                 .desired_width(f32::INFINITY)
                 .margin(Margin::same(12))
                 .hint_text("输入或粘贴要发送的文字…");
@@ -948,6 +1034,7 @@ impl Workspace {
                                     )
                                     .inner
                                 {
+                                    self.draft.batch = self.targets.clone();
                                     self.draft.sending = Some(value(&s["generation"]).to_owned());
                                     self.upload_next()
                                 }
@@ -978,7 +1065,14 @@ impl Workspace {
                 "请在对方电脑的近传窗口顶部核对数字并点「允许连接」。申请有效期 60 秒。",
             );
         } else if !active && (queue > 0 || self.draft.text) {
-            hint(ui, "内容仅保留在本机，开启配对或连接电脑后即可发送。")
+            hint(
+                ui,
+                if recipients.is_empty() {
+                    "请先连接设备，内容暂存于本机。"
+                } else {
+                    "请选择收件人，只有选中的设备可以解密。"
+                },
+            )
         }
     }
 
@@ -990,7 +1084,7 @@ impl Workspace {
             title(ui, "共享区");
             tag(ui, &list.len().to_string(), ICE);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                hint(ui, "当前共享区内的设备可见")
+                hint(ui, "仅发送方和所选收件人可见")
             });
         });
         ui.separator();
@@ -1417,6 +1511,20 @@ impl Workspace {
                         if saved.is_err() {
                             self.tell("已连接，未能保存主机地址。请检查已记住的电脑。");
                         }
+                    }
+                    let peers = items(&s["recipients"]);
+                    let previous = items(&self.state["recipients"]);
+                    if self.state["generation"] != s["generation"] || previous.is_empty() {
+                        self.targets.clear();
+                        if peers.len() == 1 {
+                            self.targets.push(value(&peers[0]["key"]).to_owned());
+                        }
+                    } else if previous
+                        .iter()
+                        .map(|d| &d["key"])
+                        .ne(peers.iter().map(|d| &d["key"]))
+                    {
+                        self.targets.clear();
                     }
                     self.generation = value(&s["generation"]).to_owned();
                     self.state = s;
@@ -1859,9 +1967,11 @@ mod tests {
             .build()?;
         let url = format!("https://{}", phone_host.addr);
         let post = |op: &str| phone.post(format!("{url}/api/{op}")).header("Origin", &url);
+        let phone_secret = crate::seal::generate();
         let joined: Value = serde_json::from_slice(
             &post("join")
                 .header("X-Device", "iPhone")
+                .header("X-Public-Key", crate::seal::public(&phone_secret))
                 .header("X-Value", pin)
                 .send()?
                 .error_for_status()?
@@ -2014,10 +2124,18 @@ mod tests {
             generation,
         ));
         app.views[2].send(Command::Text("另一台电脑".into()));
+        let (envelope, _) = crate::seal::Envelope::create(
+            &phone_secret,
+            &app.views[0].generation,
+            &[value(&state()?["hostKey"]).into()],
+            "text",
+            "来自手机".len() as u64,
+            "来自手机",
+        )?;
         post("text")
             .header("X-Session", token)
             .header("X-Generation", &app.views[0].generation)
-            .body("来自手机")
+            .body(serde_json::to_vec(&envelope)?)
             .send()?
             .error_for_status()?;
         until(&mut app, &ctx, |app| {
@@ -2037,7 +2155,7 @@ mod tests {
         until(&mut app, &ctx, |app| app.views.len() == 1);
         let after = state()?;
         assert_eq!(items(&after["items"]).len(), 1);
-        assert_eq!(after["items"][0]["text"], "来自手机");
+        assert!(!after.to_string().contains("来自手机"));
         assert_eq!(app.selected, 0);
         for server in [a, b, home] {
             server.shutdown();

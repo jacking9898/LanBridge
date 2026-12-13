@@ -136,11 +136,19 @@
   </section>
   <section id="requests" class="sheet" hidden aria-live="polite">
     <h2 data-i="link">待确认的设备</h2>
-    <p>核对设备上的 6 位数字后再允许连接。新设备可查看共享区已有的全部内容。</p>
+    <p>核对设备上的 6 位数字后再允许连接。新设备只能查看发给它的内容。</p>
     <div id="queue"></div>
   </section>
   <section class="sheet send" id="sendPanel">
     <div class="spread"><h2 data-i="upload">发送内容</h2><div class="tabs"><button id="files" aria-pressed="true">文件</button><button id="words" aria-pressed="false">文字</button></div></div>
+    <div id="audience" role="group" aria-labelledby="audienceLabel" hidden>
+      <div class="spread"><span id="audienceLabel">加密发送给</span><button class="plain" type="button" id="everyone">全选</button></div>
+      <div id="targets"></div>
+      <details id="keyCheck"><summary>核对设备密钥</summary>
+        <p>与对方屏幕上的「本机」核对。不一致时请勿发送。</p>
+        <div id="keyCodes"></div>
+      </details>
+    </div>
     <button class="drop" id="drop">
       <svg class="upload" width="82" height="65" viewBox="0 0 82 65" aria-hidden="true" fill="none">
         <path d="M11 14q0-4 4-4h20l7 7h23q5 0 5 5v32H11Z" fill="#305bc1" stroke="#588cf6"/>
@@ -161,7 +169,7 @@
     <div id="incoming" hidden></div>
   </section>
   <section class="sheet list">
-    <div class="spread"><h2 data-i="tray">共享区 <span id="count">0</span></h2><small>所有已授权设备可见</small></div>
+    <div class="spread"><h2 data-i="tray">共享区 <span id="count">0</span></h2><small>仅发送方和所选收件人可见</small></div>
     <div id="empty"><span data-i="tray"></span><p>还没有文件或文字</p><small>收到的内容会出现在这里</small></div>
     <div id="items"></div>
   </section>

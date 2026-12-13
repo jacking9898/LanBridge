@@ -10,6 +10,7 @@ mod names;
 mod pairing;
 mod picker;
 mod room;
+mod seal;
 mod server;
 mod storage;
 mod theme;

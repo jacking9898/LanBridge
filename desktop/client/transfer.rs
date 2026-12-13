@@ -1,12 +1,14 @@
 //! Progress belongs to one workspace worker, never to the selected tab.
-use super::{Api, Update, checked, encode};
+use super::{Api, Update, checked};
+use crate::seal::{self, TAG};
 use crate::{
     attachments::Source,
     room::{self, IO_BUFFER, LIMIT, PART},
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::body::Bytes;
-use reqwest::{StatusCode, blocking::Body};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use reqwest::StatusCode;
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Write},
@@ -32,7 +34,7 @@ pub struct Progress {
 }
 
 #[derive(Clone)]
-struct Meter {
+pub(super) struct Meter {
     tx: Option<Sender<Update>>,
     view: Progress,
     start: Instant,
@@ -110,19 +112,6 @@ impl Meter {
     }
 }
 
-struct Reader {
-    source: Box<dyn Read + Send>,
-    meter: Meter,
-}
-impl Read for Reader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.meter.check()?;
-        let n = self.source.read(buf)?;
-        self.meter.advance(n as u64);
-        Ok(n)
-    }
-}
-
 impl Api {
     pub(super) fn upload(&self, source: Source, generation: &str) -> Result<()> {
         let name = source.name().to_owned();
@@ -149,29 +138,12 @@ impl Api {
         };
         ensure!(total <= LIMIT, "文件过大");
         let mut meter = Meter::new(self, &name, total, false);
-        let encoded = encode(&name);
-        if !self.parts || total <= PART {
-            let body = Body::sized(
-                Reader {
-                    source: reader,
-                    meter: meter.clone(),
-                },
-                total,
-            );
-            let response = self
-                .post("send", &encoded)
-                .header("X-Generation", generation)
-                .timeout(Duration::from_secs(1800))
-                .body(body)
-                .send();
-            if response.is_err() {
-                meter.check()?;
-            }
-            checked(response?)?;
-        } else {
-            let id = room::secret();
+        {
+            let (envelope, content) = self.prepare(generation, "file", total, &name)?;
+            let header = B64.encode(serde_json::to_vec(&envelope)?);
+            let id = envelope.id;
             let result = (|| -> Result<()> {
-                while meter.view.bytes < total {
+                loop {
                     meter.check()?;
                     let offset = meter.view.bytes;
                     let len = (total - offset).min(PART);
@@ -184,12 +156,13 @@ impl Api {
                             "文件已改变，请重新选择"
                         );
                     }
-                    let data = Bytes::from(data);
+                    let data = Bytes::from(content.block(1 + offset / PART, &data, true)?);
                     let mut attempt = 0;
                     loop {
                         meter.check()?;
                         let response = self
-                            .post("part", &encoded)
+                            .post("part", "")
+                            .header("X-Seal", &header)
                             .header("X-Generation", generation)
                             .header("X-Upload", &id)
                             .header("X-Offset", offset)
@@ -214,8 +187,10 @@ impl Api {
                         meter.retry(attempt)?;
                     }
                     meter.advance(len);
+                    if meter.view.bytes == total {
+                        return Ok(());
+                    }
                 }
-                Ok(())
             })();
             if let Err(error) = result {
                 let _ = self
@@ -230,6 +205,61 @@ impl Api {
         Ok(())
     }
 
+    // Retry at the ciphertext byte offset. Unverified data stays in one bounded
+    // buffer and never reaches the destination or the image decoder.
+    pub(super) fn receive(
+        &self,
+        id: &str,
+        size: u64,
+        generation: &str,
+        out: &mut impl Write,
+        mut meter: Option<&mut Meter>,
+    ) -> Result<()> {
+        let key = self.content(id, size, generation)?;
+        let total = seal::wire_size(size);
+        let mut offset = 0;
+        let mut response = None;
+        let mut attempt = 0;
+        for index in 0..size.div_ceil(PART).max(1) {
+            let len = (size - index * PART).min(PART);
+            let mut block = vec![0; (len + TAG) as usize];
+            let mut used = 0;
+            while used < block.len() {
+                if let Some(m) = &meter {
+                    m.check()?;
+                }
+                if response.is_none() {
+                    match self.download_from(id, total, offset, generation) {
+                        Ok(r) => response = Some(r),
+                        Err(e) if e.is::<reqwest::Error>() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let n = response
+                    .as_mut()
+                    .and_then(|r| r.read(&mut block[used..]).ok())
+                    .unwrap_or(0);
+                if n == 0 {
+                    response = None;
+                    attempt += 1;
+                    if let Some(m) = meter.as_deref_mut() {
+                        m.retry(attempt)?;
+                    } else {
+                        bail!("图片传输中断");
+                    }
+                } else {
+                    used += n;
+                    offset += n as u64;
+                    attempt = 0;
+                }
+            }
+            out.write_all(&key.block(1 + index, &block, false)?)?;
+            if let Some(m) = meter.as_deref_mut() {
+                m.advance(len);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn save(&self, id: &str, path: &Path, size: u64, generation: &str) -> Result<()> {
         ensure!(size <= LIMIT, "文件过大");
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("请选择保存目录")?)?;
@@ -240,40 +270,8 @@ impl Api {
             size,
             true,
         );
-        let mut buf = vec![0; IO_BUFFER];
-        let mut attempt = 0;
-        loop {
-            meter.check()?;
-            let offset = meter.view.bytes;
-            match self.download_from(id, size, offset, generation) {
-                Ok(mut response) => {
-                    while meter.view.bytes < size {
-                        meter.check()?;
-                        let Ok(n) = response.read(&mut buf) else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        out.write_all(&buf[..n])?;
-                        meter.advance(n as u64);
-                    }
-                    if meter.view.bytes == size {
-                        break;
-                    }
-                    if meter.view.bytes > offset {
-                        attempt = 0;
-                    }
-                }
-                Err(e) if self.parts && e.is::<reqwest::Error>() => {}
-                Err(e) => return Err(e),
-            }
-            if !self.parts {
-                bail!("文件未传完整，请重新下载");
-            }
-            attempt += 1;
-            meter.retry(attempt)?;
-        }
+        self.receive(id, size, generation, &mut out, Some(&mut meter))?;
+        meter.check()?;
         out.flush()?;
         drop(out);
         tmp.persist_noclobber(path)
@@ -294,18 +292,26 @@ mod tests {
     fn recovers_lost_ack_and_truncated_download() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let (tx, rx) = mpsc::channel();
+        let receiver = seal::generate();
+        let (tx_seal, rx_seal) = mpsc::channel();
         let api = Api {
             client: Api::client().build()?,
             origin: format!("http://{}", listener.local_addr()?),
             token: room::secret(),
             updates: Some(tx),
-            parts: true,
+            keys: Default::default(),
+            targets: vec![seal::public(&receiver)],
         };
+        let host_key = seal::generate();
+        let own = seal::public(&host_key);
+        api.keys.borrow_mut().secret = Some(host_key);
+        api.keys.borrow_mut().generation = "test".into();
         let total = 2 * PART + 17;
         let content: Vec<u8> = (0..total).map(|n| (n % 251) as u8).collect();
         let expected = content.clone();
         let worker = thread::spawn(move || -> Result<()> {
             let mut upload = None;
+            let mut wire = Vec::new();
             for (index, offset) in [0, PART, PART, 2 * PART, 0, 1234567]
                 .into_iter()
                 .enumerate()
@@ -337,7 +343,19 @@ mod tests {
                         upload = Some(id.to_string())
                     }
                     let next = total.min(offset + PART);
-                    assert!(body == expected[offset as usize..next as usize]);
+                    let e: seal::Envelope =
+                        serde_json::from_slice(&B64.decode(header("x-seal").unwrap())?)?;
+                    let (_, key) = e.open(&receiver, "test")?;
+                    assert!(
+                        key.block(offset / PART + 1, &body, false)?
+                            == expected[offset as usize..next as usize]
+                    );
+                    if index != 1 {
+                        wire.extend_from_slice(&body);
+                    }
+                    if index == 3 {
+                        tx_seal.send(e).unwrap();
+                    }
                     if index == 1 {
                         continue;
                     }
@@ -349,12 +367,13 @@ mod tests {
                     )?;
                 } else {
                     assert!(headers[0].starts_with("POST /api/download "));
+                    let total = wire.len() as u64;
                     if index == 4 {
                         write!(
                             socket,
                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total}\r\n\r\n"
                         )?;
-                        socket.write_all(&expected[..1234567])?;
+                        socket.write_all(&wire[..1234567])?;
                     } else {
                         write!(
                             socket,
@@ -362,7 +381,7 @@ mod tests {
                             total - 1,
                             total - offset
                         )?;
-                        socket.write_all(&expected[offset as usize..])?;
+                        socket.write_all(&wire[offset as usize..])?;
                     }
                 }
             }
@@ -372,6 +391,7 @@ mod tests {
         let src = dir.path().join("resume.bin");
         std::fs::write(&src, &content)?;
         api.upload(Source::Path(src), "test")?;
+        api.unlock(serde_json::json!({"seal":1,"partSize":PART,"generation":"test","connected":true,"ownKey":own,"devices":[],"items":[{"id":"item","seal":rx_seal.recv()?}],"incoming":[]}))?;
         let dest = dir.path().join("saved.bin");
         api.save("item", &dest, total, "test")?;
         worker.join().unwrap()?;
@@ -395,7 +415,7 @@ mod tests {
             assert!(
                 events
                     .iter()
-                    .any(|p| p.retry > 0 && p.bytes == if saving { 1234567 } else { PART })
+                    .any(|p| p.retry > 0 && p.bytes == if saving { 0 } else { PART })
             );
             assert!(
                 events

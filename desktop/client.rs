@@ -1,9 +1,11 @@
 //! Native client for the same authenticated API used by the browser.
+mod keys;
 mod transfer;
+use crate::seal;
 use crate::{
     attachments::{self, Source},
     lan::Peer,
-    room::{self, LIMIT},
+    room::LIMIT,
 };
 use anyhow::{Context, Result, bail, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -12,6 +14,7 @@ use reqwest::{
     blocking::{Client, RequestBuilder, Response},
 };
 use serde_json::Value;
+use std::cell::RefCell;
 use std::{
     io::Read,
     path::PathBuf,
@@ -44,7 +47,8 @@ struct Api {
     origin: String,
     token: String,
     updates: Option<Sender<Update>>,
-    parts: bool,
+    keys: RefCell<keys::Session>,
+    targets: Vec<String>,
 }
 fn checked(response: Response) -> Result<Response> {
     if response.status().is_success() {
@@ -78,17 +82,22 @@ impl Api {
             .tls_built_in_root_certs(false)
             .add_root_certificate(Certificate::from_der(&peer.root)?)
             .build()?;
+        let secret = seal::generate();
+        let public = seal::public(&secret);
         let mut api = Self {
             client,
             origin: format!("https://{}", peer.addr),
             token: String::new(),
             updates: None,
-            parts: false,
+            keys: Default::default(),
+            targets: vec![],
         };
+        api.keys.borrow_mut().secret = Some(secret);
         let name = if cfg!(windows) { "Windows" } else { "Mac" };
         let mut request = api
             .post("join", pin)
             .header("X-Device", name)
+            .header("X-Public-Key", public)
             .header("X-LanBridge-Desktop", "1");
         if let Some(name) = computer {
             request = request.header("X-LanBridge-Computer", encode(name));
@@ -100,6 +109,10 @@ impl Api {
             "配对响应异常"
         );
         api.token = token.to_owned();
+        if result["seal"] != 1 {
+            let _ = api.post("leave", "").send();
+            bail!("请升级主机，两端都需支持加密");
+        }
         Ok(api)
     }
     fn post(&self, op: &str, val: &str) -> RequestBuilder {
@@ -110,7 +123,7 @@ impl Api {
             .header("X-Value", val)
     }
     fn state(&self) -> Result<Value> {
-        json(self.post("state", "").send()?)
+        self.unlock(json(self.post("state", "").send()?)?)
     }
     fn download_from(
         &self,
@@ -119,17 +132,16 @@ impl Api {
         offset: u64,
         generation: &str,
     ) -> Result<Response> {
-        ensure!(size <= LIMIT, "文件过大");
+        ensure!(size <= seal::wire_size(LIMIT), "文件过大");
         let form = format!("session={}&id={}", encode(&self.token), encode(id));
         let mut request = self
             .post("download", "")
+            .header("X-Generation", generation)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .timeout(Duration::from_secs(1800))
             .body(form);
         if offset > 0 {
-            request = request
-                .header("X-Offset", offset)
-                .header("X-Generation", generation);
+            request = request.header("X-Offset", offset);
         }
         let response = checked(request.send()?)?;
         if offset > 0 {
@@ -149,12 +161,15 @@ impl Api {
         );
         Ok(response)
     }
-    fn copy_image(&self, id: &str, size: u64) -> Result<eframe::egui::ColorImage> {
+    fn copy_image(
+        &self,
+        id: &str,
+        size: u64,
+        generation: &str,
+    ) -> Result<eframe::egui::ColorImage> {
         ensure!(size <= attachments::MAX_COPY, "图片过大，请另存为文件");
         let mut bytes = Vec::new();
-        self.download_from(id, size, 0, "")?
-            .take(size)
-            .read_to_end(&mut bytes)?;
+        self.receive(id, size, generation, &mut bytes, None)?;
         ensure!(bytes.len() as u64 == size, "图片未传完整");
         attachments::decoded_image(&bytes).context("图片解码失败，请另存为文件")
     }
@@ -176,7 +191,13 @@ impl Api {
                 )?;
             }
             Command::Text(text) => {
-                checked(request("text", "").body(text).send()?)?;
+                ensure!(!text.trim().is_empty(), "请输入文字");
+                let (sealed, _) = self.prepare(generation, "text", text.len() as u64, &text)?;
+                checked(
+                    request("text", "")
+                        .body(serde_json::to_vec(&sealed)?)
+                        .send()?,
+                )?;
             }
             Command::Upload(source, target) => {
                 ensure!(generation == target, "共享会话已变化，请重新确认");
@@ -195,7 +216,7 @@ pub enum Target {
     Local { origin: String, token: String },
     Remote(Peer, String, Option<String>),
 }
-pub type Commands = Sender<(Command, String)>;
+pub type Commands = Sender<(Command, String, Vec<String>)>;
 pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
     let (tx, rx) = mpsc::channel();
     let (output, updates) = mpsc::channel();
@@ -209,7 +230,8 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
                     origin,
                     token,
                     updates: None,
-                    parts: false,
+                    keys: Default::default(),
+                    targets: vec![],
                 })
                 .map_err(Into::into),
             Target::Remote(peer, pin, computer) => Api::connect(peer, &pin, computer.as_deref()),
@@ -227,7 +249,7 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
             match api.state() {
                 Ok(state) => {
                     failures = 0;
-                    api.parts = state["partSize"] == room::PART;
+
                     if output.send(Update::State(state)).is_err() {
                         break;
                     }
@@ -244,18 +266,21 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
                     }
                 }
             }
-            let (cmd, generation): (Command, String) =
+            let (cmd, generation, targets): (Command, String, Vec<String>) =
                 match rx.recv_timeout(Duration::from_millis(800)) {
                     Ok(c) => c,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => break,
                 };
+            api.targets = targets;
             let text = matches!(cmd, Command::Text(_));
             let result = match cmd {
                 Command::Leave if remote => break,
-                Command::CopyImage(id, size) => api.copy_image(&id, size).map(|image| {
-                    let _ = output.send(Update::Image(image));
-                }),
+                Command::CopyImage(id, size) => {
+                    api.copy_image(&id, size, &generation).map(|image| {
+                        let _ = output.send(Update::Image(image));
+                    })
+                }
                 cmd => api.send(cmd, &generation),
             };
             if output.send(Update::Done(result, text)).is_err() {
@@ -273,7 +298,7 @@ pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::Server;
+    use crate::{room, server::Server};
     #[test]
     fn collapsed_invitation_only_refreshes_on_expansion() -> Result<()> {
         let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
@@ -284,7 +309,8 @@ mod tests {
             origin,
             token: server.admin.clone(),
             updates: None,
-            parts: true,
+            keys: Default::default(),
+            targets: vec![],
         };
         host.send(Command::Act("on", "127.0.0.1".into()), "")?;
         let state = host.state()?;
@@ -315,12 +341,13 @@ mod tests {
         let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
         let rt = tokio::runtime::Runtime::new()?;
         let (server, origin) = rt.block_on(Server::start(true))?;
-        let host = Api {
+        let mut host = Api {
             client: Api::client().build()?,
             origin,
             token: server.admin.clone(),
             updates: None,
-            parts: true,
+            keys: Default::default(),
+            targets: vec![],
         };
         host.send(Command::Act("on", "127.0.0.1".into()), "")?;
         let state = host.state()?;
@@ -347,7 +374,7 @@ mod tests {
         invalid.root[0] ^= 1;
         assert!(Api::connect(invalid, pin, None).is_err());
         let computer = "工作室的 MacBook Pro · 研发与设计 (2026)";
-        let guest = Api::connect(peer, pin, Some(computer))?;
+        let mut guest = Api::connect(peer.clone(), pin, Some(computer))?;
         let request = &host.state()?["requests"][0];
         assert_eq!(request["name"], computer);
         let waiting = guest.state()?;
@@ -396,6 +423,8 @@ mod tests {
         assert_eq!(host.state()?["devices"][0]["name"], "客厅电脑");
         let s = guest.state()?;
         let generation = s["generation"].as_str().unwrap();
+        guest.targets = vec![s["hostKey"].as_str().unwrap().into()];
+        host.targets = vec![s["ownKey"].as_str().unwrap().into()];
         guest.send(Command::Text("桌面互传".into()), generation)?;
         assert_eq!(host.state()?["items"][0]["text"], "桌面互传");
         let dir = tempfile::tempdir()?;
@@ -440,14 +469,22 @@ mod tests {
         let image = &host.state()?["items"][0];
         assert!(image["name"].as_str().unwrap().ends_with(".png"));
         assert_eq!(
-            host.copy_image(image["id"].as_str().unwrap(), shot.len)?
+            host.copy_image(image["id"].as_str().unwrap(), shot.len, generation)?
                 .size,
             [2, 2]
         );
         // Exercise the real HTTPS server, including replay of both acknowledgements.
-        let upload_id = room::secret();
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (envelope, content) =
+            guest.prepare(generation, "file", room::PART + 3, "resume.bin")?;
+        let header = STANDARD.encode(serde_json::to_vec(&envelope)?);
+        let upload_id = envelope.id;
         let part = |api: &Api, offset: u64, bytes: Vec<u8>, session: &str| {
-            api.post("part", "resume.bin")
+            let bytes = content
+                .block(1 + offset / room::PART, &bytes, true)
+                .unwrap();
+            api.post("part", "")
+                .header("X-Seal", &header)
                 .header("X-Generation", session)
                 .header("X-Offset", offset)
                 .header("X-Total", room::PART + 3)
@@ -493,13 +530,104 @@ mod tests {
         let active = host.state()?;
         let item_id = active["items"][0]["id"].as_str().unwrap();
         let mut bytes = vec![];
-        host.download_from(item_id, room::PART + 3, room::PART - 1, generation)?
+        let wire = seal::wire_size(room::PART + 3);
+        host.download_from(item_id, wire, room::PART + 16, generation)?
             .read_to_end(&mut bytes)?;
-        assert_eq!(bytes, [42, 3, 3, 3]);
+        assert_eq!(content.block(2, &bytes, false)?, [3, 3, 3]);
+        let mut clear = Vec::new();
+        host.receive(item_id, room::PART + 3, generation, &mut clear, None)?;
+        assert_eq!(&clear[room::PART as usize - 1..], &[42, 3, 3, 3]);
+        assert!(
+            !server
+                .room
+                .lock()
+                .unwrap()
+                .state("host")
+                .to_string()
+                .contains("resume.bin")
+        );
         assert!(
             host.download_from(item_id, room::PART + 3, 1, "wrong")
                 .is_err()
         );
+        // A second approved guest with the same IP cannot list or fetch it.
+        let another = Api::connect(peer, active["pin"].as_str().unwrap(), None)?;
+        let pending = host.state()?;
+        host.send(
+            Command::Act(
+                "allow",
+                pending["requests"][0]["id"].as_str().unwrap().into(),
+            ),
+            generation,
+        )?;
+        let outsider = another.state()?;
+        assert_eq!(outsider["items"], serde_json::json!([]));
+        assert!(another.download_from(item_id, wire, 0, generation).is_err());
+        assert!(
+            !another
+                .post("local-key", "")
+                .header("X-Generation", generation)
+                .send()?
+                .status()
+                .is_success()
+        );
+        assert!(
+            !another
+                .post("send", "plain")
+                .header("X-Generation", generation)
+                .body("plain")
+                .send()?
+                .status()
+                .is_success()
+        );
+        // A host can inspect the relay storage, but it has no recipient key
+        // for guest-to-guest transfers. Test the stored bytes and UI separately.
+        let old_targets = std::mem::replace(
+            &mut guest.targets,
+            vec![outsider["ownKey"].as_str().unwrap().into()],
+        );
+        let private = dir.path().join("private.bin");
+        for bytes in [b"guest-only data".as_slice(), b"".as_slice()] {
+            std::fs::write(&private, bytes)?;
+            guest.send(
+                Command::Upload(Source::Path(private.clone()), generation.into()),
+                generation,
+            )?;
+            let incoming = another.state()?;
+            let id = incoming["items"][0]["id"].as_str().unwrap();
+            let size = bytes.len() as u64;
+            assert_eq!(incoming["items"][0]["name"], "private.bin");
+            assert!(
+                !host.state()?["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|i| i["id"] == id)
+            );
+            assert!(
+                host.download_from(id, seal::wire_size(size), 0, generation)
+                    .is_err()
+            );
+            let mut clear = Vec::new();
+            another.receive(id, size, generation, &mut clear, None)?;
+            assert_eq!(clear, bytes);
+            {
+                let r = server.room.lock().unwrap();
+                let item = &r.items[0];
+                assert!(item.seal.open(&r.host_secret, generation).is_err());
+                let path = item.file.as_ref().unwrap().path();
+                let mut encrypted = std::fs::read(path)?;
+                assert_eq!(encrypted.len(), bytes.len() + 16);
+                assert_ne!(encrypted.as_slice(), bytes);
+                encrypted[0] ^= 1;
+                std::fs::write(path, encrypted)?;
+            }
+            let bad = dir.path().join("must-not-exist.bin");
+            assert!(another.save(id, &bad, size, generation).is_err());
+            assert!(!bad.exists());
+            guest.send(Command::Act("remove", id.into()), generation)?;
+        }
+        guest.targets = old_targets;
         // Host and guest have the same IP in this test. Only the sending
         // session owns an item, even when the host is the receiver.
         let shared = host.state()?;
@@ -515,15 +643,15 @@ mod tests {
             assert!(sender.send(remove(), generation).is_ok());
         }
         assert_eq!(guest.state()?["items"].as_array().unwrap().len(), 0);
-        json(part(&guest, 0, vec![1; room::PART as usize], generation)?)?;
+        json(part(&guest, 0, vec![42; room::PART as usize], generation)?)?;
         guest.send(Command::Act("abort", upload_id.clone()), generation)?;
         assert!(server.room.lock().unwrap().parts.is_empty());
-        json(part(&guest, 0, vec![1; room::PART as usize], generation)?)?;
+        json(part(&guest, 0, vec![42; room::PART as usize], generation)?)?;
         for p in server.room.lock().unwrap().parts.values_mut() {
             p.updated -= Duration::from_secs(301);
         }
         assert_eq!(host.state()?["incoming"], serde_json::json!([]));
-        json(part(&guest, 0, vec![1; room::PART as usize], generation)?)?;
+        json(part(&guest, 0, vec![42; room::PART as usize], generation)?)?;
         host.send(Command::Act("off", String::new()), generation)?;
         assert!(server.room.lock().unwrap().parts.is_empty());
         assert!(guest.state().is_err());

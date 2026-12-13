@@ -1,7 +1,8 @@
 mod parts;
 use crate::{
     identity, lan,
-    room::{self, Item, LIMIT},
+    room::{self, Item},
+    seal::{self, Envelope},
     server::Endpoint,
 };
 use axum::{
@@ -13,15 +14,19 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::percent_decode_str;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
-use tokio::io::AsyncWriteExt;
+use std::{net::Ipv4Addr, time::Duration};
+
 use tokio_util::io::ReaderStream;
 
 const HTML: &str = include_str!("../src/web/index.html");
-const JS: &str = include_str!("../src/web/app.js");
+const JS: &str = concat!(
+    include_str!("../src/web/seal.js"),
+    "\n",
+    include_str!("../src/web/app.js")
+);
 const CSS: &str = include_str!("../src/web/style.css");
 const ICON: &str = include_str!("../src/web/icon.svg");
 const SETUP: &str = include_str!("../src/web/setup.js");
@@ -270,8 +275,18 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         }
     }
     let length = h("content-length").parse::<u64>().ok();
-    let mut lease = None;
-    let (owner, cancel, len, name) = {
+    if op == "send" {
+        return Err(conflicting("请升级近传，当前共享区仅接收加密内容"));
+    }
+    let text = if op == "text" {
+        let bytes = to_bytes(stream.take().unwrap(), 26 << 10)
+            .await
+            .map_err(|_| BAD)?;
+        Some(serde_json::from_slice::<Envelope>(&bytes).map_err(|_| BAD)?)
+    } else {
+        None
+    };
+    let (lease, cancel) = {
         let mut r = server.room.lock().unwrap();
         r.tick();
         if !ep.host
@@ -310,6 +325,7 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                     &device_hint,
                     &hint("x-device-nickname"),
                     desktop,
+                    h("x-public-key"),
                 )
                 .map_err(conflicting)?;
             r.record("申请响应 HTTP 200");
@@ -332,6 +348,9 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
             r.owner(token, ip).ok_or(DENY)?
         }
         .to_owned();
+        if op == "local-key" && ep.host && generation == r.generation && !r.devices.is_empty() {
+            return Ok(r.host_secret.to_bytes().to_vec().into_response());
+        }
         if op == "state" {
             let mut state = r.state(&owner);
             if !ep.host {
@@ -340,7 +359,15 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
             return Ok(Json(state).into_response());
         }
         if op == "download" {
-            let item = r.items.iter().find(|i| i.id == value).ok_or(MISSING)?;
+            let item = r
+                .items
+                .iter()
+                .find(|i| i.id == value && r.addressed(&owner, &i.seal))
+                .ok_or(MISSING)?;
+            let wire = seal::wire_size(item.size);
+            if generation != r.generation {
+                return Err(DENY);
+            }
             let mut file = item
                 .file
                 .as_ref()
@@ -352,7 +379,7 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
             if !h("x-offset").is_empty() {
                 use std::io::{Seek, SeekFrom};
                 offset = h("x-offset").parse::<u64>().map_err(|_| BAD)?;
-                if offset >= item.size || generation != r.generation {
+                if offset >= wire {
                     return Err(BAD);
                 }
                 file.seek(SeekFrom::Start(offset)).map_err(|_| DISK)?;
@@ -360,15 +387,12 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
             let file_stream =
                 ReaderStream::with_capacity(tokio::fs::File::from_std(file), room::IO_BUFFER);
             let content = Body::from_stream(file_stream.take_until(cancel.cancelled_owned()));
-            let disp = format!(
-                "attachment; filename*=UTF-8''{}",
-                utf8_percent_encode(&item.name, NON_ALPHANUMERIC)
-            );
+            let disp = "attachment; filename=encrypted.bin";
             let mut response = (
                 [
                     (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-                    (header::CONTENT_DISPOSITION, disp),
-                    (header::CONTENT_LENGTH, (item.size - offset).to_string()),
+                    (header::CONTENT_DISPOSITION, disp.to_owned()),
+                    (header::CONTENT_LENGTH, (wire - offset).to_string()),
                 ],
                 content,
             )
@@ -377,12 +401,8 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                 *response.status_mut() = StatusCode::PARTIAL_CONTENT;
                 response.headers_mut().insert(
                     header::CONTENT_RANGE,
-                    HeaderValue::from_str(&format!(
-                        "bytes {offset}-{}/{}",
-                        item.size - 1,
-                        item.size
-                    ))
-                    .map_err(|_| BAD)?,
+                    HeaderValue::from_str(&format!("bytes {offset}-{}/{}", wire - 1, wire))
+                        .map_err(|_| BAD)?,
                 );
             }
             r.touch();
@@ -394,7 +414,7 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
             }
             return Ok(().into_response());
         }
-        if !matches!(op, "send" | "text" | "part") {
+        if !matches!(op, "text" | "part") {
             r.action(&owner, op, value, &decode(h("x-name"))?, generation)
                 .map_err(|e| if op == "rename" { conflicting(e) } else { DENY })?;
             return Ok(().into_response());
@@ -402,113 +422,45 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         if r.generation != generation || r.pin.is_none() && r.devices.is_empty() {
             return Err(DENY);
         }
-        let len = length.ok_or(BAD)?;
-        if len > LIMIT || (op == "text" && len > 16384) {
-            return Err((StatusCode::PAYLOAD_TOO_LARGE, "发送内容过大"));
-        }
-        let name = if op == "text" {
-            "文字".to_string()
-        } else {
-            decode(value)?
-        };
-        if !room::filename(&name) {
-            return Err((StatusCode::BAD_REQUEST, "请修改文件名后重试"));
-        }
-        let cancel = r.cancellation(&owner).ok_or(DENY)?;
-        if op == "part" {
-            let part = parts::Part::parse(h("x-upload"), h("x-offset"), h("x-total"), len)?;
-            lease = Some(part.prepare(&mut r, &owner, &name, &server.room)?);
-        } else {
-            if r.writing.contains_key(&owner) || r.parts.get(&owner).is_some_and(|p| p.busy) {
-                return Err(conflicting("本机正在发送"));
+        if let Some(seal) = text {
+            if !r.accepts(&owner, &seal)
+                || seal.kind != "text"
+                || r.items.iter().any(|i| i.seal.id == seal.id)
+            {
+                return Err(DENY);
             }
-            if op == "send" {
-                r.parts.remove(&owner);
-            }
-            if !r.has_capacity(len) {
+            if !r.has_capacity(seal.size) {
                 return Err(conflicting("共享区已满"));
             }
-            if op == "send" && !crate::storage::enough_space(r.required_space(len)) {
-                return Err(DISK);
-            }
-            r.writing.insert(owner.clone(), len);
+            r.items.insert(
+                0,
+                Item {
+                    id: room::secret(),
+                    size: seal.size,
+                    seal,
+                    owner,
+                    file: None,
+                },
+            );
+            r.touch();
+            return Ok(().into_response());
         }
-        r.touch();
-        (owner, cancel, len, name)
-    };
-    if let Some(part) = lease {
-        return part.receive(stream.unwrap(), cancel).await;
-    }
-    let reserve = Reservation {
-        room: &server.room,
-        owner: &owner,
-        generation,
-    };
-    let receive = async {
-        let body = stream.unwrap();
-        if op == "text" {
-            let bytes = to_bytes(body, 16384).await.map_err(|_| BAD)?;
-            let text = String::from_utf8(bytes.to_vec()).map_err(|_| BAD)?;
-            if text.trim().is_empty() {
-                return Err(BAD);
-            }
-            return Ok((None, Some(text)));
-        }
-        let file = tempfile::NamedTempFile::new().map_err(|_| DISK)?;
-        let mut out = tokio::io::BufWriter::with_capacity(
-            room::IO_BUFFER,
-            tokio::fs::File::from_std(file.reopen().map_err(|_| DISK)?),
-        );
-        let mut bytes = body.into_data_stream();
-        let mut count = 0;
-        while let Some(chunk) = bytes.next().await {
-            let chunk = chunk.map_err(|_| BAD)?;
-            count += chunk.len() as u64;
-            if count > len {
-                return Err(BAD);
-            }
-            out.write_all(&chunk).await.map_err(|_| DISK)?;
-        }
-        if count != len {
+        let encoded = h("x-seal");
+        if encoded.len() > 4096 {
             return Err(BAD);
         }
-        out.flush().await.map_err(|_| DISK)?;
-        Ok((Some(Arc::new(file)), None))
+        let seal = serde_json::from_slice::<Envelope>(&STANDARD.decode(encoded).map_err(|_| BAD)?)
+            .map_err(|_| BAD)?;
+        let cancel = r.cancellation(&owner).ok_or(DENY)?;
+        let part = parts::Part::parse(
+            h("x-upload"),
+            h("x-offset"),
+            h("x-total"),
+            length.ok_or(BAD)?,
+        )?;
+        let lease = part.prepare(&mut r, &owner, seal, &server.room)?;
+        r.touch();
+        (lease, cancel)
     };
-    let (file, text) = tokio::select! {res=receive=>res?,_=cancel.cancelled()=>return Err(DENY)};
-    let mut r = server.room.lock().unwrap();
-    if r.generation != generation || !r.valid(&owner) {
-        return Err(DENY);
-    }
-    r.items.insert(
-        0,
-        Item {
-            upload: None,
-            id: room::secret(),
-            owner: owner.clone(),
-            name,
-            size: len,
-            text,
-            file,
-        },
-    );
-    r.touch();
-    drop(r);
-    drop(reserve);
-    Ok(().into_response())
-}
-
-// A dropped connection must release its upload reservation too.
-struct Reservation<'a> {
-    room: &'a std::sync::Mutex<room::Room>,
-    owner: &'a str,
-    generation: &'a str,
-}
-impl Drop for Reservation<'_> {
-    fn drop(&mut self) {
-        let mut room = self.room.lock().unwrap();
-        if room.generation == self.generation {
-            room.writing.remove(self.owner);
-        }
-    }
+    lease.receive(stream.unwrap(), cancel).await
 }

@@ -213,8 +213,7 @@ async function main(){
  assert.equal(await probe(base,'join','','https://invalid.example'),403);
  console.log('PASS isolated roles + origin');
  const name='收发测试 🐟.txt',body=Buffer.from('hello 世界\n'.repeat(3000));
- await admin.setInputFiles('#picker',{name,mimeType:'text/plain',buffer:body});
- await admin.getByText(name,{exact:true}).waitFor();
+ assert.ok(await admin.locator('#drop').isDisabled());
  phone=await newTab(true,'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)');
  await phone.goto(base+'/#'+refreshed);await phone.waitForSelector('#verify');
  await admin.waitForSelector('.request');
@@ -226,6 +225,9 @@ async function main(){
  const pin2=await admin.innerText('#pin');
  await phone.goto(base);await phone.fill('#code',pin2);await phone.click('#pair button');
  await admin.click('.allow');
+ await admin.waitForSelector('#targets .recipient[aria-pressed=true]');
+ await admin.setInputFiles('#picker',{name,mimeType:'text/plain',buffer:body});
+ await admin.getByText(name,{exact:true}).waitFor();
  await phone.getByText(name,{exact:true}).waitFor();
  await admin.waitForSelector('#renew',{state:'hidden'});
  assert.equal(await phone.innerText('#hostName'),'LanBridge Test');
@@ -381,6 +383,45 @@ async function main(){
  });
  await fourth.goto(invite);await fourth.getByText(/3 个接入名额已满/).waitFor();
  const pages=[phone,tablet,laptop];
+ for(const p of [tablet,laptop])assert.equal(await p.locator('.row').count(),0);
+ await phone.click('#words');
+ assert.ok(await phone.locator('#sendText').isDisabled());
+ await phone.click('#keyCheck summary');
+ await tablet.click('#keyCheck summary');
+ const remotePrint=await phone.locator('#keyCodes>div').filter({hasText:'iPad'}).locator('code').innerText();
+ assert.ok(remotePrint===await tablet.locator('#keyCodes code').first().innerText());
+ await phone.click('#keyCheck summary');
+ await tablet.click('#keyCheck summary');
+ await phone.locator('#targets button').filter({hasText:'iPad'}).focus();
+ await phone.keyboard.press('Space');
+ assert.equal(await phone.locator('#targets [aria-pressed=true]').count(),1);
+ await phone.fill('#text','定向文字');await phone.click('#sendText');
+ await tablet.getByText('定向文字',{exact:true}).waitFor();
+ await phone.click('#files');
+ const secretFile=Buffer.from('selected devices only');
+ await phone.setInputFiles('#picker',{name:'定向文件.bin',mimeType:'application/octet-stream',buffer:secretFile});
+ await tablet.getByText('定向文件.bin',{exact:true}).waitFor();
+ await assertDownload(tablet,'定向文件.bin',secretFile);
+ const id=await tablet.evaluate(()=>state.items.find(i=>i.name==='定向文件.bin').id);
+ for(const page of [laptop,admin]){
+  const result=await page.evaluate(async id=>{
+   const s=await api('state');
+   const response=await fetch('/api/download',{method:'POST',headers:{'X-Generation':s.generation},body:new URLSearchParams({session:key,id})});
+   return [s.items.some(i=>i.id===id||i.seal.from===s.devices.find(d=>d.kind==='iPhone').key),response.status];
+  },id);
+  assert.deepEqual(result,[false,404]);
+  assert.equal(await page.locator('.row').filter({hasText:'定向'}).count(),0);
+ }
+ assert.ok(await tablet.evaluate(async id=>{
+  const s=await api('state');
+  const data=JSON.stringify(s.items);
+  const response=await fetch('/api/download',{method:'POST',headers:{'X-Generation':s.generation},body:new URLSearchParams({session:key,id})});
+  return !data.includes('定向')&&!(await response.text()).includes('selected devices only');
+ },id));
+ console.log('PASS encrypted guest to guest transfer excludes paired laptop and host, direct downloads denied');
+ await phone.waitForFunction(()=>document.getElementById('toast').hidden||!document.getElementById('toast').getClientRects().length).catch(()=>{});
+ await shot(phone,'encrypted');
+ for(const p of pages)await p.click('#everyone');
  await Promise.all(pages.map(async (p,n)=>{
   await p.click('#files');
   await p.setInputFiles('#picker',{name:'并发'+n+'.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(1048576+n,10+n)});
@@ -394,7 +435,7 @@ async function main(){
  const removeOther=await laptop.evaluate(async()=>{
   const headers={'X-Session':sessionStorage.getItem('key')};
   const s=await (await fetch('/api/state',{method:'POST',headers})).json();
-  const other=s.items.find(i=>i.name==='并发1.bin');
+  const other=s.items.find(i=>i.id===state.items.find(x=>x.name==='并发1.bin').id);
   return (await fetch('/api/remove',{method:'POST',headers:{...headers,'X-Value':other.id}})).status;
  });
  assert.equal(removeOther,403);
@@ -414,6 +455,8 @@ async function main(){
  console.log('PASS Android model in pending and connected device lists');
  await tablet.click('#off');await tablet.click('#yes');await tablet.waitForSelector('#message');
  await admin.waitForSelector('#qr');
+ await laptop.waitForFunction(()=>state.devices.length===2);
+ await laptop.click('#everyone');
  await laptop.click('#words');await laptop.fill('#text','其他设备仍能传输');await laptop.click('#sendText');
  await fourth.getByText('其他设备仍能传输',{exact:true}).waitFor();
  console.log('PASS per-device kick, pause, resume, replace and voluntary leave');
@@ -435,7 +478,7 @@ async function main(){
  const initialCode=await admin.innerText('#pin');
  const status=await macGuest.evaluate(async([code,computer])=>{
   const res=await fetch('/api/join',{method:'POST',headers:{
-   'X-Value':code,'X-Device':'Mac','X-LanBridge-Desktop':'1',
+   'X-Public-Key':await seal.join(),'X-Value':code,'X-Device':'Mac','X-LanBridge-Desktop':'1',
    'X-LanBridge-Computer':encodeURIComponent(computer)
   }});
   return res.status;
