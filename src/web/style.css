@@ -141,6 +141,10 @@ dialog::backdrop{background:#050b17ad;backdrop-filter:blur(5px)}
 .kick{color:var(--red)}
 .device,.request{gap:8px;border-bottom:1px solid var(--line);padding:10px 0}
 .device .info{line-height:1.4}
+#hostInfo{display:flex;align-items:center;gap:8px;padding:8px 0 12px;border-bottom:1px solid var(--line)}
+#hostInfo .device-icon{color:var(--ice);background:#182f4d}
+#hostName{font-size:16px;line-height:1.4;overflow-wrap:anywhere}
+#hostIp{display:block;margin-top:3px;font:13px/1.4 var(--mono);color:var(--ice)}
 .device small,.request small{font:13px/1.4 var(--mono)}
 .device .plain{font-size:14px;padding:5px}
 .device-icon{width:34px;height:38px}

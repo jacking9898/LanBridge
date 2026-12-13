@@ -26,6 +26,8 @@ pub static LOOPBACK_TEST: Mutex<()> = Mutex::new(());
 #[derive(Clone)]
 pub struct Server {
     pub room: Arc<Mutex<Room>>,
+    pub known: crate::known::Shared,
+    pub host_name: Option<String>,
     pub nearby: Arc<Mutex<lan::Nearby>>,
     pub admin: String,
     pub test: bool,
@@ -51,7 +53,19 @@ impl Server {
         } else {
             lan::discover(room.clone(), exit.clone())
         };
+        let known = if test {
+            Default::default()
+        } else {
+            crate::known::start(room.clone(), exit.clone())
+        };
+        let host_name = if test {
+            Some("LanBridge Test".into())
+        } else {
+            crate::names::host_name()
+        };
         let server = Self {
+            known,
+            host_name,
             room,
             nearby,
             admin: secret(),

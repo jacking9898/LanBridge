@@ -5,6 +5,25 @@ use tokio::sync::Semaphore;
 // Keep the permit in the blocking task: timing out a system call cannot stop it.
 static LOOKUPS: Semaphore = Semaphore::const_new(crate::room::CAP);
 
+// Never include this in discovery packets, unauthenticated pages or logs.
+pub fn host_name() -> Option<String> {
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok()?;
+    #[cfg(target_os = "macos")]
+    let name = {
+        let output = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()?
+    };
+    let text = name.trim();
+    crate::room::clean(text, 255).then(|| text.to_string())
+}
+
 pub async fn resolve(ip: Ipv4Addr) -> Option<String> {
     if !ip.is_private() {
         return None;

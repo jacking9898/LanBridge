@@ -4,6 +4,7 @@ mod attachments;
 mod client;
 mod http;
 mod identity;
+mod known;
 mod lan;
 mod names;
 mod picker;

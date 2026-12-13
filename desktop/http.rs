@@ -289,6 +289,7 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                     h("x-device"),
                     &hint("x-device-model"),
                     &hint("x-device-nickname"),
+                    h("x-lanbridge-desktop") == "1",
                 )
                 .map_err(conflicting)?;
             r.record("申请响应 HTTP 200");
@@ -310,7 +311,11 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         }
         .to_owned();
         if op == "state" {
-            return Ok(Json(r.state(&owner)).into_response());
+            let mut state = r.state(&owner);
+            if !ep.host {
+                state["hostName"] = json!(server.host_name);
+            }
+            return Ok(Json(state).into_response());
         }
         if op == "download" {
             let item = r.items.iter().find(|i| i.id == value).ok_or(MISSING)?;
@@ -342,6 +347,13 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         if !matches!(op, "send" | "text") {
             r.action(&owner, op, value, &decode(h("x-name"))?, generation)
                 .map_err(|e| if op == "rename" { conflicting(e) } else { DENY })?;
+            if ep.host
+                && op == "allow"
+                && !server.test
+                && let Some(ip) = r.desktop_ip(value)
+            {
+                crate::known::remember_incoming(server.known.clone(), ip);
+            }
             if ep.host
                 && op == "allow"
                 && !server.test

@@ -50,7 +50,7 @@ struct Workspace {
     rx: Receiver<Update>,
     busy: bool,
     unlocking: bool,
-    invite_open: bool,
+    address_input: Option<String>,
     draft: Draft,
     message: String,
     notice: Option<(String, Instant)>,
@@ -166,7 +166,7 @@ impl Workspace {
             verified: false,
             busy: false,
             unlocking: false,
-            invite_open: false,
+            address_input: None,
             draft: Draft::default(),
             nic: 0,
             message: String::new(),
@@ -190,7 +190,7 @@ impl Workspace {
     fn act(&mut self, op: &'static str, arg: &str) {
         self.send(Command::Act(op, arg.into()))
     }
-    fn qr(&mut self, ui: &mut Ui, data: String) {
+    fn qr(&mut self, ui: &mut Ui, data: String, side: f32) {
         if self.qr.as_ref().is_none_or(|q| q.0 != data) {
             self.qr = qrcode::QrCode::new(data.as_bytes())
                 .ok()
@@ -198,7 +198,7 @@ impl Workspace {
         }
         let Some((_, code)) = &self.qr else { return };
         let n = code.width();
-        let k = (182. / (n + 8) as f32).floor();
+        let k = (side / (n + 8) as f32).floor().max(1.);
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(k * (n + 8) as f32), Sense::hover());
         ui.painter().rect_filled(rect, 0., Color32::WHITE);
         for x in 0..n {
@@ -262,24 +262,64 @@ impl Workspace {
         ui.add_space(7.);
         ui.separator();
         ui.add_space(4.);
-        let (peers, failed) = {
+        let (mut peers, failed) = {
             let n = self.server.nearby.lock().unwrap();
             (n.peers.clone(), n.failed)
         };
+        let (saved, unavailable, error) = {
+            let book = self.server.known.lock().unwrap();
+            (book.entries.clone(), book.unavailable, book.error)
+        };
+        let udp = peers.iter().map(|p| p.ip).collect::<Vec<_>>();
+        for (ip, entry) in &saved {
+            if !udp.contains(ip)
+                && let Some(pc) = &entry.computer
+            {
+                peers.push(pc.clone());
+            }
+        }
+        peers.sort_by_key(|p| !saved.contains_key(&p.ip));
         ui.horizontal(|ui| {
             icon(ui, Icon::Screen, ICE);
             title(ui, "附近的电脑");
-            if !peers.is_empty() {
-                tag(ui, &peers.len().to_string(), ICE)
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.link("按地址连接").clicked() {
+                    self.address_input = Some(String::new());
+                    ui.memory_mut(|m| m.request_focus(Id::new("manual-address")));
+                }
+            });
         });
+        if unavailable {
+            hint(ui, "部分网卡无法接收地址查询，请检查 TCP 47938。");
+        }
+        if error {
+            hint(ui, "已记住的电脑读取或保存失败。");
+        }
         if failed {
             hint(ui, "发现服务异常，请检查网络权限或重复运行的近传。");
-        } else if peers.is_empty() {
+        } else if peers.is_empty() && saved.is_empty() {
             if self.remote.is_none() && s["address"].is_null() && s["enrollment"].is_null() {
                 radar(ui);
             }
             hint(ui, "正在搜索… 在同一局域网的电脑上打开近传。");
+        }
+        for (ip, entry) in &saved {
+            if !peers.iter().any(|p| p.ip == *ip) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(mono(ip.to_string()).size(13.));
+                    hint(
+                        ui,
+                        if entry.checked {
+                            "未发现"
+                        } else {
+                            "查找中…"
+                        },
+                    );
+                    if ui.link("忘记").clicked() {
+                        self.forget(*ip);
+                    }
+                });
+            }
         }
         for device in peers {
             let requested = device.requested()
@@ -311,6 +351,9 @@ impl Workspace {
                                             self.pin.clear();
                                         }
                                     }
+                                    Offer::Idle if !udp.contains(&device.ip) => {
+                                        hint(ui, "请对方开启配对")
+                                    }
                                     Offer::Idle if notified => hint(ui, "已提醒"),
                                     Offer::Idle => {
                                         if ui
@@ -333,6 +376,14 @@ impl Workspace {
                                 }
                             }
                         });
+                        if saved.contains_key(&device.ip) {
+                            ui.horizontal(|ui| {
+                                hint(ui, "已记住");
+                                if ui.link("忘记").clicked() {
+                                    self.forget(device.ip);
+                                }
+                            });
+                        }
                         if requested {
                             hint(ui, "对方希望你开启配对");
                             if ui.button("开启本机配对").clicked() {
@@ -360,7 +411,11 @@ impl Workspace {
                     "已连接主机"
                 },
             );
-            ui.label(mono(addr.to_string()));
+            if let Some(name) = s["hostName"].as_str() {
+                ui.add(Label::new(RichText::new(name).strong()).truncate())
+                    .on_hover_text(name);
+            }
+            ui.label(mono(format!("主机 IP  {}", addr.ip())));
             if s["waiting"] == true {
                 hint(ui, "请与主机核对数字");
                 ui.label(mono(value(&s["code"])).size(30.));
@@ -383,7 +438,7 @@ impl Workspace {
         if ca.is_object() {
             title(ui, "首次连接手机");
             hint(ui, "扫码打开设置页，安装前核对完整指纹");
-            ui.vertical_centered(|ui| self.qr(ui, value(&ca["url"]).into()));
+            ui.vertical_centered(|ui| self.qr(ui, value(&ca["url"]).into(), 182.));
             ui.label(mono(value(&ca["url"])));
             ui.label(value(&ca["name"]));
             hint(ui, format!("SHA-256  {}", value(&ca["fingerprint"])));
@@ -418,6 +473,66 @@ impl Workspace {
             return;
         }
         let connected = s["connected"] == true;
+        let full = items(&s["devices"]).len() >= crate::room::CAP;
+        if connected {
+            ui.spacing_mut().item_spacing.y = 5.;
+        }
+        if let Some(pin) = s["pin"].as_str().filter(|_| !full) {
+            let address = value(&s["address"]);
+            let data = format!("{address}/#{pin}");
+            let code = format!("{} {}", &pin[..3], &pin[3..]);
+            if connected {
+                let side = (ui.available_width() - 105.).clamp(110., 153.);
+                ui.horizontal(|ui| {
+                    self.qr(ui, data, side);
+                    ui.vertical(|ui| {
+                        hint(ui, "配对码");
+                        ui.label(mono(code).size(20.).strong());
+                        if ui.link("复制地址").clicked() {
+                            ui.ctx().copy_text(address.to_owned());
+                            self.tell("已复制连接地址");
+                        }
+                        if ui.link("暂停配对").clicked() {
+                            self.act("pause", "")
+                        }
+                    });
+                });
+            } else {
+                title(ui, "等待设备连接");
+                hint(ui, "手机扫码，电脑输入下方配对码");
+                ui.vertical_centered(|ui| {
+                    self.qr(ui, data, 182.);
+                    ui.label(mono(code).size(30.));
+                    let t = s["inviteSeconds"].as_u64().unwrap_or(0);
+                    hint(ui, format!("配对码 {:02}:{:02} 后过期", t / 60, t % 60));
+                });
+            }
+            if ui
+                .link(mono(address).size(12.))
+                .on_hover_text("复制连接地址")
+                .clicked()
+            {
+                ui.ctx().copy_text(address.to_owned());
+                self.tell("已复制连接地址");
+            }
+            hint(
+                ui,
+                format!(
+                    "电脑核对指纹  {}",
+                    value(&s["rootFingerprint"]).get(..12).unwrap_or("")
+                ),
+            );
+            ui.separator();
+        } else {
+            self.qr = None;
+            if full {
+                hint(ui, "名额已满，断开一台后可继续配对。");
+            } else if connected
+                && button(ui, Icon::Plus, "恢复配对", false, ui.available_width()).clicked()
+            {
+                self.act("invite", "")
+            }
+        }
         if connected {
             ui.horizontal(|ui| {
                 icon(ui, Icon::Nodes, MINT);
@@ -427,7 +542,7 @@ impl Workspace {
             for device in items(&s["devices"]) {
                 Frame::new()
                     .fill(RAISED)
-                    .inner_margin(11)
+                    .inner_margin(8)
                     .corner_radius(9.)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -466,60 +581,6 @@ impl Workspace {
                         });
                     });
             }
-            if items(&s["devices"]).len() < 3 {
-                if button(
-                    ui,
-                    if self.invite_open {
-                        Icon::Close
-                    } else {
-                        Icon::Plus
-                    },
-                    if self.invite_open {
-                        "收起邀请"
-                    } else {
-                        "添加设备"
-                    },
-                    false,
-                    ui.available_width(),
-                )
-                .clicked()
-                {
-                    self.invite_open = !self.invite_open;
-                    if self.invite_open && s["pin"].is_null() {
-                        self.act("invite", "")
-                    }
-                }
-                if s["pin"].is_string() && ui.link("暂停接收新设备").clicked() {
-                    self.invite_open = false;
-                    self.act("pause", "")
-                }
-            }
-        }
-        if let Some(pin) = s["pin"].as_str()
-            && (!connected || self.invite_open)
-        {
-            if !connected {
-                title(ui, "等待设备连接");
-                hint(ui, "手机扫码，电脑输入下方配对码");
-            }
-            ui.vertical_centered(|ui| {
-                self.qr(ui, format!("{}/#{pin}", value(&s["address"])));
-                ui.label(mono(format!("{}  {}", &pin[..3], &pin[3..])).size(30.));
-                if !connected {
-                    let t = s["inviteSeconds"].as_u64().unwrap_or(0);
-                    hint(ui, format!("配对码 {:02}:{:02} 后过期", t / 60, t % 60));
-                } else {
-                    hint(ui, "配对码每 5 分钟自动更新")
-                }
-            });
-            ui.label(mono(value(&s["address"])));
-            hint(
-                ui,
-                format!(
-                    "电脑核对指纹  {}",
-                    value(&s["rootFingerprint"]).get(..12).unwrap_or("")
-                ),
-            );
         }
         ui.separator();
         if connected {
@@ -925,7 +986,65 @@ impl Workspace {
             });
         }
     }
+    fn forget(&mut self, ip: std::net::Ipv4Addr) {
+        let result = self.server.known.lock().unwrap().forget(ip);
+        if result.is_err() {
+            self.tell("无法移除该地址");
+        }
+    }
     fn dialogs(&mut self, ctx: &Context) {
+        if let Some(input) = &mut self.address_input {
+            let mut close = false;
+            let mut save = None;
+            let mut open = None;
+            let modal = Modal::new(Id::new("direct")).frame(panel()).show(ctx, |ui| {
+                ui.set_width(365.);
+                title(ui, "按地址连接");
+                let label = ui.label("另一台电脑的内网 IPv4 或 HTTPS 地址");
+                let field = ui.add(TextEdit::singleline(input)
+                    .id(Id::new("manual-address"))
+                    .char_limit(64)
+                    .desired_width(f32::INFINITY))
+                    .labelled_by(label.id);
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                hint(ui, "两台电脑都更新到 alpha.7 后，只需记住 IP。近传会自动查找当前端口。旧版可输入完整地址在浏览器打开。");
+                let parsed = crate::known::parse(input);
+                if !input.is_empty() && let Err(e) = &parsed {
+                    ui.colored_label(RED, e.to_string());
+                }
+                ui.horizontal(|ui| {
+                    close = ui.button("取消").clicked();
+                    if let Ok((ip, address)) = parsed {
+                        if address.is_some() && ui.button("在浏览器打开").clicked() {
+                            open = address;
+                        }
+                        if ui.button("记住并查找").clicked() || enter {
+                            save = Some(ip);
+                        }
+                    }
+                });
+            });
+            if close || modal.should_close() {
+                self.address_input = None;
+            } else if let Some(addr) = open {
+                self.address_input = None;
+                if webbrowser::open(&format!("https://{addr}/")).is_err() {
+                    self.tell("无法打开浏览器");
+                }
+            } else if let Some(ip) = save {
+                self.address_input = None;
+                if lan::networks(self.server.test).iter().any(|n| n.ip == ip) {
+                    self.tell("请输入另一台电脑的地址");
+                } else {
+                    let result = self.server.known.lock().unwrap().remember(ip);
+                    self.tell(if result.is_ok() {
+                        "已记住，正在查找电脑"
+                    } else {
+                        "无法保存地址。最多记住 16 台电脑，请检查列表和目录权限。"
+                    });
+                }
+            }
+        }
         if let Some(picker) = &mut self.draft.picker
             && let Some(paths) = picker.show(ctx)
         {
@@ -1199,10 +1318,16 @@ impl Workspace {
                     {
                         self.rename = None;
                     }
-                    if self.state["connected"] != s["connected"]
-                        || items(&self.state["devices"]).len() != items(&s["devices"]).len()
+                    if !self.server.test
+                        && self.state["connected"] != true
+                        && s["connected"] == true
+                        && let Some(std::net::SocketAddr::V4(addr)) = self.remote
+                        && items(&s["devices"]).iter().any(|d| d["mine"] == true)
                     {
-                        self.invite_open = false;
+                        let saved = self.server.known.lock().unwrap().remember(*addr.ip());
+                        if saved.is_err() {
+                            self.tell("已连接，未能保存主机地址。请检查已记住的电脑。");
+                        }
                     }
                     self.generation = value(&s["generation"]).to_owned();
                     self.state = s;
@@ -1258,7 +1383,8 @@ impl Workspace {
         None
     }
     fn draw(&mut self, ctx: &Context, tabs: &[Option<std::net::SocketAddr>]) {
-        let modal = self.rename.is_some()
+        let modal = self.address_input.is_some()
+            || self.rename.is_some()
             || self.confirm.is_some()
             || self.peer.is_some()
             || self.draft.picker.is_some();
@@ -1472,7 +1598,14 @@ mod tests {
                     .bytes()?,
             )?)
         };
+        assert!(state()?.get("hostName").is_none());
         allow(&home);
+        assert_eq!(state()?["hostName"], "LanBridge Test");
+        {
+            let r = home.room.lock().unwrap();
+            let s = r.state("host");
+            assert!(r.desktop_ip(value(&s["devices"][0]["id"])).is_none());
+        }
         let ctx = Context::default();
         let mut app = App::new(&ctx, home.clone(), origin);
         until(&mut app, &ctx, |a| a.views[0].state["connected"] == true);
@@ -1513,7 +1646,26 @@ mod tests {
             };
             assert!(visible("附近的电脑"));
             assert!(visible("本机 · 1 台"));
+            if i == 0 {
+                assert!(visible("暂停配对"));
+                assert!(visible(value(&app.views[i].state["address"])));
+                assert!(app.views[i].qr.is_some());
+            } else {
+                assert!(visible("LanBridge Test"));
+                assert!(visible("主机 IP"));
+            }
         }
+        app.selected = 0;
+        for (op, shown) in [("pause", false), ("invite", true)] {
+            app.views[0].act(op, "");
+            until(&mut app, &ctx, |a| {
+                a.views[0].state["pin"].is_string() == shown
+            });
+            let _ = ctx.run(RawInput::default(), |ctx| app.show(ctx));
+            assert_eq!(app.views[0].qr.is_some(), shown);
+            assert_eq!(app.views.len(), 3);
+        }
+        app.selected = 2;
         let file = tempfile::NamedTempFile::new()?;
         std::fs::write(file.path(), b"desktop-only")?;
         let generation = app.views[1].generation.clone();

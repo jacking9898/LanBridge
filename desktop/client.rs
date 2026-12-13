@@ -80,7 +80,12 @@ impl Api {
             token: String::new(),
         };
         let name = if cfg!(windows) { "Windows" } else { "Mac" };
-        let result = json(api.post("join", pin).header("X-Device", name).send()?)?;
+        let result = json(
+            api.post("join", pin)
+                .header("X-Device", name)
+                .header("X-LanBridge-Desktop", "1")
+                .send()?,
+        )?;
         let token = result["token"].as_str().context("配对响应异常")?;
         ensure!(
             token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -300,7 +305,9 @@ mod tests {
         assert!(Api::connect(invalid, pin).is_err());
         let guest = Api::connect(peer, pin)?;
         let request = &host.state()?["requests"][0];
-        assert_eq!(guest.state()?["code"], request["code"]);
+        let waiting = guest.state()?;
+        assert_eq!(waiting["code"], request["code"]);
+        assert!(waiting.get("hostName").is_none());
         host.send(
             Command::Act("allow", request["id"].as_str().unwrap().into()),
             "",
@@ -310,6 +317,15 @@ mod tests {
             "",
         )?;
         assert_eq!(guest.state()?["self"], "我的电脑");
+        assert_eq!(guest.state()?["hostName"], "LanBridge Test");
+        assert!(
+            server
+                .room
+                .lock()
+                .unwrap()
+                .desktop_ip(request["id"].as_str().unwrap())
+                .is_some()
+        );
         guest.send(Command::Rename(String::new(), "客厅电脑".into()), "")?;
         assert_eq!(host.state()?["devices"][0]["name"], "客厅电脑");
         let s = guest.state()?;

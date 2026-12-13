@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PORT: u16 = 47938;
+pub const PORT: u16 = 47938;
 const MAGIC: &[u8] = b"LANBRIDGE2\0";
 #[derive(Clone, Serialize)]
 pub struct Network {
@@ -110,7 +110,7 @@ fn presence(busy: bool) -> Vec<u8> {
     [ONLINE, &[PLATFORM, u8::from(busy)]].concat()
 }
 
-fn advertisement(room: &crate::room::Room, ip: Ipv4Addr) -> Vec<u8> {
+pub fn advertisement(room: &crate::room::Room, ip: Ipv4Addr) -> Vec<u8> {
     match &room.session {
         Some(s) if s.net.ip == ip && s.setup.is_none() && room.pin.is_some() => {
             packet(s.port, &s.root)
@@ -157,6 +157,18 @@ fn decode(bytes: &[u8], ip: Ipv4Addr) -> Option<(&'static str, Offer)> {
     ))
 }
 
+pub fn computer(bytes: &[u8], ip: Ipv4Addr) -> Option<Computer> {
+    let (platform, offer) = decode(bytes, ip)?;
+    Some(Computer {
+        ip,
+        platform,
+        offer,
+        seen: Instant::now(),
+        asked: None,
+        sent: None,
+    })
+}
+
 fn local_peer(ip: Ipv4Addr, nets: &[Network]) -> bool {
     ip.is_private()
         && !nets.iter().any(|net| net.ip == ip)
@@ -187,25 +199,17 @@ impl Nearby {
             }
             return;
         }
-        let Some((platform, offer)) = decode(bytes, ip) else {
+        let Some(mut incoming) = computer(bytes, ip) else {
             return;
         };
         if let Some(peer) = self.peers.iter_mut().find(|p| p.ip == ip) {
-            if !matches!(offer, Offer::Idle) {
-                peer.sent = None;
+            incoming.asked = peer.asked;
+            if matches!(incoming.offer, Offer::Idle) {
+                incoming.sent = peer.sent;
             }
-            peer.seen = Instant::now();
-            peer.platform = platform;
-            peer.offer = offer;
+            *peer = incoming;
         } else if self.peers.len() < 32 {
-            self.peers.push(Computer {
-                ip,
-                platform,
-                offer,
-                seen: Instant::now(),
-                asked: None,
-                sent: None,
-            });
+            self.peers.push(incoming);
             self.peers.sort_by_key(|p| p.ip);
         }
     }

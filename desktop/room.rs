@@ -35,6 +35,7 @@ pub struct Device {
     token: String,
     name: String,
     kind: String,
+    desktop: bool,
     custom: bool,
     network_name: Option<String>,
     ip: Ipv4Addr,
@@ -227,6 +228,12 @@ impl Room {
         unreachable!()
     }
 
+    pub fn desktop_ip(&self, id: &str) -> Option<Ipv4Addr> {
+        self.devices
+            .iter()
+            .find(|d| d.id == id && d.desktop)
+            .map(|d| d.ip)
+    }
     pub fn lookup_ip(&self, id: &str) -> Option<Ipv4Addr> {
         self.devices
             .iter()
@@ -248,6 +255,7 @@ impl Room {
         device: &str,
         model: &str,
         nickname: &str,
+        desktop: bool,
     ) -> Result<Value, &'static str> {
         if self.devices.len() + self.pending.len() >= CAP {
             return Err("3 个接入名额已满");
@@ -294,6 +302,7 @@ impl Room {
             ip,
             name,
             kind: kind.to_owned(),
+            desktop,
             custom: nickname.is_some(),
             network_name: None,
             end: after(60),
@@ -501,7 +510,7 @@ mod tests {
         let ip = Ipv4Addr::LOCALHOST;
         let connect = |r: &mut Room, model: &str, nickname: &str| {
             let pin = r.pin.clone().unwrap();
-            r.join(ip, &pin, "Android", model, nickname).unwrap();
+            r.join(ip, &pin, "Android", model, nickname, false).unwrap();
             let id = r.pending.last().unwrap().id.clone();
             assert!(r.lookup_ip(&id).is_none());
             r.action("host", "allow", &id, "", "").unwrap();

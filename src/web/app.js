@@ -273,6 +273,11 @@ function render(s){
  if(s.connected){
   const full=s.devices.length>=s.capacity;
   set('peer',host?'已授权设备':'已连接主机');
+  if(!host){
+   set('hostName',s.hostName||'近传主机');
+   set('hostIp',location.hostname);
+   show('hostInfo',true);
+  }
   show('inviteToggle',host&&!full);
   set('inviteToggle',s.pin?'暂停配对':'添加设备');
   set('expiry',(full&&host?'名额已满，断开一台可继续扫码。':'')+'无收发时约 '+Math.ceil(s.seconds/60)+' 分钟后清空。');

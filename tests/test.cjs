@@ -215,15 +215,21 @@ async function main(){
  await admin.click('.allow');
  await phone.getByText(name,{exact:true}).waitFor();
  await admin.waitForSelector('#renew',{state:'hidden'});
+ assert.equal(await phone.innerText('#hostName'),'LanBridge Test');
+ assert.equal(await phone.innerText('#hostIp'),new URL(base).hostname);
+ assert.equal(await admin.isVisible('#hostInfo'),false);
+ console.log('PASS paired phone shows host name and host IP');
  assert.equal(await phone.evaluate(async()=>{
   const response=await fetch('/api/state',{method:'POST',headers:{'X-Session':sessionStorage.getItem('key')}});
   return (await response.json()).recent
  }),null);
+ await phone.evaluate(()=>document.getElementById('hostName').textContent='LANBRIDGE-LONG-NAME-'.repeat(5));
  for(const width of [320,390,768]){
   await phone.setViewportSize({width,height:844});
   assert.ok(await phone.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  }
  await phone.setViewportSize({width:390,height:844});
+ await phone.evaluate(()=>document.getElementById('hostName').textContent='LanBridge Test');
  await shot(phone,'mobile');
  await assertDownload(phone,name,body);console.log('PASS host to guest');
  const f2=Buffer.alloc(2097153,111);
