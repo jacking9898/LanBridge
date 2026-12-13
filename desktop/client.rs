@@ -378,6 +378,21 @@ mod tests {
                 .size,
             [2, 2]
         );
+        // Host and guest have the same IP in this test. Only the sending
+        // session owns an item, even when the host is the receiver.
+        let shared = host.state()?;
+        for item in shared["items"].as_array().unwrap() {
+            let (sender, receiver) = if item["mine"] == true {
+                (&host, &guest)
+            } else {
+                (&guest, &host)
+            };
+            let id = item["id"].as_str().unwrap();
+            let remove = || Command::Act("remove", id.to_owned());
+            assert!(receiver.send(remove(), generation).is_err());
+            assert!(sender.send(remove(), generation).is_ok());
+        }
+        assert_eq!(guest.state()?["items"].as_array().unwrap().len(), 0);
         host.send(Command::Act("off", String::new()), generation)?;
         assert!(guest.state().is_err());
         server.exit.cancel();

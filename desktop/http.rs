@@ -250,6 +250,12 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                 }
                 return Ok(().into_response());
             }
+            "allow" | "reject" => {
+                server
+                    .decide_pairing(value, op == "allow")
+                    .map_err(|_| DENY)?;
+                return Ok(().into_response());
+            }
             "networks" => return Ok(Json(lan::networks(server.test)).into_response()),
             "quit" => {
                 let cancel = server.exit.clone();
@@ -293,6 +299,8 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                 )
                 .map_err(conflicting)?;
             r.record("申请响应 HTTP 200");
+            drop(r);
+            server.refresh_desktop();
             return Ok(Json(join).into_response());
         }
         if !ep.host
@@ -347,26 +355,6 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         if !matches!(op, "send" | "text") {
             r.action(&owner, op, value, &decode(h("x-name"))?, generation)
                 .map_err(|e| if op == "rename" { conflicting(e) } else { DENY })?;
-            if ep.host
-                && op == "allow"
-                && !server.test
-                && let Some(ip) = r.desktop_ip(value)
-            {
-                crate::known::remember_incoming(server.known.clone(), ip);
-            }
-            if ep.host
-                && op == "allow"
-                && !server.test
-                && let Some(ip) = r.lookup_ip(value)
-            {
-                let room = server.room.clone();
-                let id = value.to_owned();
-                tokio::spawn(async move {
-                    if let Some(name) = crate::names::resolve(ip).await {
-                        room.lock().unwrap().set_network_name(&id, &name);
-                    }
-                });
-            }
             return Ok(().into_response());
         }
         if r.generation != generation || r.pin.is_none() && r.devices.is_empty() {

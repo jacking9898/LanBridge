@@ -148,7 +148,7 @@ function make(tag,cls,label){
  const e=document.createElement(tag);e.className=cls;if(label)e.textContent=label;return e
 }
 function list(items){
- const ids=items.map(i=>JSON.stringify([i.id,i.sender])).join(',');
+ const ids=items.map(i=>JSON.stringify([i.id,i.sender,i.mine])).join(',');
  if(ids===lastList)return;
  lastList=ids;set('count',items.length);show('empty',!items.length);$('items').replaceChildren();
  for(const i of items){
@@ -158,9 +158,9 @@ function list(items){
   const save=make('button','soft',i.text?'复制':'下载');save.prepend(icon(i.text?'copy':'download'));
   save.onclick=()=>i.text?copy(i.text):download(i);
   row.append(type,info,save);
-  if(host||i.mine){
-   const remove=make('button','plain');remove.title='移除';remove.setAttribute('aria-label','移除');remove.append(icon('remove'));
-   remove.onclick=()=>ask('从共享区移除？','所有设备将无法再获取这条内容。已下载的副本会保留。','移除',ok=>ok&&run('remove',i.id));
+  if(i.mine===true){
+   const remove=make('button','plain');remove.title='撤回';remove.setAttribute('aria-label','撤回');remove.append(icon('remove'));
+   remove.onclick=()=>ask('撤回我发送的内容？','所有设备将无法再获取这条内容。已下载的副本会保留。','撤回',ok=>ok&&run('remove',i.id));
    row.append(remove)
   }
   $('items').append(row);

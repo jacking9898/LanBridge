@@ -421,13 +421,20 @@ impl Room {
                 let i = self
                     .items
                     .iter()
-                    .position(|i| i.id == id && (host || i.owner == who))
+                    .position(|i| i.id == id && i.owner == who)
                     .ok_or("无法撤回")?;
                 self.items.remove(i);
             }
             _ => return Err("操作不可用"),
         }
         Ok(())
+    }
+    pub fn requests(&self) -> Vec<Value> {
+        self.pending
+            .iter()
+            .filter(|d| d.end > Instant::now())
+            .map(|d| json!({"id": d.id,"name":d.name,"ip":d.ip,"code":d.code}))
+            .collect()
     }
     pub fn state(&self, who: &str) -> Value {
         let host = who == "host";
@@ -448,11 +455,7 @@ impl Room {
             "name":d.display(host),"kind":d.kind,"ip":(host||who==d.id).then_some(d.ip)})
             })
             .collect();
-        let requests: Vec<_> = self
-            .pending
-            .iter()
-            .map(|d| json!({"id":d.id,"name":d.name,"ip":d.ip,"code":d.code}))
-            .collect();
+        let requests = host.then(|| self.requests());
         let items: Vec<_> = self
             .items
             .iter()
@@ -462,7 +465,7 @@ impl Room {
             })
             .collect();
         json!({"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
-            "generation":self.generation,"pin":host.then_some(&self.pin),"requests":host.then_some(requests),
+            "generation":self.generation,"pin":host.then_some(&self.pin),"requests":requests,
             "recent":host.then_some(&self.recent),"logPath":(host&&!self.log_failed).then_some(&self.log),
             "inviteSeconds":left(self.invite),"seconds":left(self.expiry),"setupSeconds":left(self.invite),
             "enrollment":enrollment,"address":sharing.map(|s|&s.address),"fingerprint":sharing.map(|s|&s.fingerprint),

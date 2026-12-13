@@ -26,6 +26,7 @@ pub static LOOPBACK_TEST: Mutex<()> = Mutex::new(());
 #[derive(Clone)]
 pub struct Server {
     pub room: Arc<Mutex<Room>>,
+    pub desktop: Arc<std::sync::OnceLock<eframe::egui::Context>>,
     pub known: crate::known::Shared,
     pub runtime: tokio::runtime::Handle,
     pub host_name: Option<String>,
@@ -61,6 +62,7 @@ impl Server {
             crate::names::host_name()
         };
         let server = Self {
+            desktop: Default::default(),
             known,
             runtime: tokio::runtime::Handle::current(),
             host_name,
@@ -89,6 +91,39 @@ impl Server {
             }
         });
         Ok((server, address))
+    }
+    pub fn refresh_desktop(&self) {
+        if let Some(ctx) = self.desktop.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    // Only the local window and the authenticated host API can decide a request.
+    // This path stays available while the transfer worker is busy.
+    pub fn decide_pairing(&self, id: &str, allow: bool) -> Result<(), &'static str> {
+        let (desktop_ip, lookup_ip) = {
+            let mut r = self.room.lock().unwrap();
+            r.tick();
+            r.action("host", if allow { "allow" } else { "reject" }, id, "", "")?;
+            (r.desktop_ip(id), r.lookup_ip(id))
+        };
+        self.refresh_desktop();
+        if allow && !self.test {
+            let _guard = self.runtime.enter();
+            if let Some(ip) = desktop_ip {
+                crate::known::remember_incoming(self.known.clone(), ip);
+            }
+            if let Some(ip) = lookup_ip {
+                let room = self.room.clone();
+                let id = id.to_owned();
+                tokio::spawn(async move {
+                    if let Some(name) = crate::names::resolve(ip).await {
+                        room.lock().unwrap().set_network_name(&id, &name);
+                    }
+                });
+            }
+        }
+        Ok(())
     }
     pub fn shutdown(&self) {
         self.exit.cancel();

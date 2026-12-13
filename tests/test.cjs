@@ -240,8 +240,23 @@ async function main(){
  await admin.getByText('<b>私密内容</b>',{exact:true}).waitFor();
  await shot(admin,'active');
  assert.equal(await phone.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
- await admin.locator('.row .plain').first().click();await admin.click('#yes');await phone.getByText('<b>私密内容</b>',{exact:true}).waitFor({state:'hidden'});
- console.log('PASS literal text and remove');
+ const recall=(page,text)=>page.locator('.row').filter({hasText:text}).getByRole('button',{name:'撤回'});
+ for(const [sender,receiver,label] of [[admin,phone,name],[phone,admin,'返回.bin'],[phone,admin,'<b>私密内容</b>']]){
+  assert.equal(await recall(sender,label).count(),1);
+  assert.equal(await recall(receiver,label).count(),0);
+ }
+ const forbidden=await admin.evaluate(async()=>{
+  const headers={'X-Session':sessionStorage.getItem('key')};
+  const s=await (await fetch('/api/state',{method:'POST',headers})).json();
+  const received=s.items.filter(i=>!i.mine);
+  return Promise.all(received.map(async item=>(await fetch('/api/remove',{method:'POST',headers:{...headers,'X-Value':item.id}})).status));
+ });
+ assert.deepEqual(forbidden,[403,403]);
+ await recall(phone,'<b>私密内容</b>').click();await phone.click('#yes');
+ await admin.getByText('<b>私密内容</b>',{exact:true}).waitFor({state:'hidden'});
+ await recall(phone,'返回.bin').click();await phone.click('#yes');
+ await admin.getByText('返回.bin',{exact:true}).waitFor({state:'hidden'});
+ console.log('PASS sender-only recall for files and text, host cannot recall incoming items');
  const old=await phone.evaluate(()=>sessionStorage.getItem('key'));
  await admin.waitForSelector('#devices .device');
  assert.match(await admin.innerText('#devices'),/iPhone.*[\s\S]*127\.0\.0\.1/);

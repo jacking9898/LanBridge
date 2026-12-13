@@ -103,6 +103,7 @@ pub fn size(n: u64) -> String {
 impl App {
     pub fn new(ctx: &Context, server: Server, origin: String) -> Self {
         font(ctx);
+        let _ = server.desktop.set(ctx.clone());
         let url = format!("{origin}/#{}", server.admin);
         let target = client::Target::Local {
             origin,
@@ -925,35 +926,17 @@ impl Workspace {
                 }
             }
         }
-        if !active && (queue > 0 || self.draft.text) {
+        if s["waiting"] == true {
+            hint(
+                ui,
+                "请在对方电脑的近传窗口顶部核对数字并点「允许连接」。申请有效期 60 秒。",
+            );
+        } else if !active && (queue > 0 || self.draft.text) {
             hint(ui, "内容仅保留在本机，开启配对或连接电脑后即可发送。")
         }
     }
 
     fn sharing(&mut self, ui: &mut Ui, s: &Value) {
-        for d in items(&s["requests"]) {
-            Frame::new()
-                .fill(rgb(20, 52, 72))
-                .inner_margin(12)
-                .corner_radius(10.)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(format!(
-                        "{}  ·  {}   请求连接",
-                        value(&d["name"]),
-                        value(&d["ip"])
-                    ));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(mono(format!("核对码  {}", value(&d["code"]))).size(18.));
-                        if action(ui, "允许连接", true) {
-                            self.act("allow", value(&d["id"]))
-                        }
-                        if action(ui, "拒绝", false) {
-                            self.act("reject", value(&d["id"]))
-                        }
-                    });
-                });
-        }
         self.composer(ui, s);
         ui.add_space(8.);
         let list = items(&s["items"]);
@@ -980,7 +963,7 @@ impl Workspace {
                 ui.horizontal(|ui| {
                     file_icon(ui, name, 42.);
                     let copy = attachments::picture(name) && len <= attachments::MAX_COPY;
-                    let remove = self.remote.is_none() || item["mine"] == true;
+                    let remove = item["mine"] == true;
                     let actions =
                         90. + if copy { 100. } else { 0. } + if remove { 70. } else { 0. };
                     ui.vertical(|ui| {
@@ -1220,6 +1203,58 @@ impl eframe::App for App {
     }
 }
 impl App {
+    fn approvals(&mut self, ctx: &Context) {
+        // The host may be viewing a remote share or scrolling a long list.
+        // Always draw local approvals above those panels, outside the transfer worker.
+        let host = &self.views[0].server;
+        let requests = host.room.lock().unwrap().requests();
+        if requests.is_empty() {
+            return;
+        }
+        let mut decision = None;
+        TopBottomPanel::top("host-approvals")
+            .frame(
+                Frame::new()
+                    .fill(rgb(20, 52, 72))
+                    .inner_margin(Margin::symmetric(24, 8)),
+            )
+            .show(ctx, |ui| {
+                for request in &requests {
+                    let id = value(&request["id"]);
+                    ui.push_id(id, |ui| {
+                        ui.horizontal(|ui| {
+                            icon(ui, Icon::Nodes, MINT);
+                            let label = format!(
+                                "{} · {} 请求连接本机",
+                                value(&request["name"]),
+                                value(&request["ip"])
+                            );
+                            ui.add_sized(
+                                [ui.available_width() - 345., 34.],
+                                Label::new(&label).truncate(),
+                            )
+                            .on_hover_text(&label);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action(ui, "允许连接", true) {
+                                    decision = Some((id, true));
+                                }
+                                if action(ui, "拒绝", false) {
+                                    decision = Some((id, false));
+                                }
+                                ui.label(
+                                    mono(format!("核对码  {}", value(&request["code"]))).size(18.),
+                                );
+                            });
+                        });
+                    });
+                }
+            });
+        if let Some((id, allow)) = decision
+            && host.decide_pairing(id, allow).is_err()
+        {
+            self.views[self.selected].tell("申请已过期或已处理，请对方重新申请");
+        }
+    }
     fn show(&mut self, ctx: &Context) {
         let active = &mut self.views[self.selected];
         TopBottomPanel::top("title")
@@ -1278,6 +1313,7 @@ impl App {
                     });
                 });
             });
+        self.approvals(ctx);
         let tabs: Vec<_> = self.views.iter().map(|v| v.remote).collect();
         let mut next = self.selected;
         if tabs.len() > 1 {
@@ -1307,8 +1343,6 @@ impl App {
                             };
                             if i == 0 && reminder {
                                 name.push_str(" · 配对提醒");
-                            } else if !items(&view.state["requests"]).is_empty() {
-                                name.push_str(" · 待确认");
                             } else if view.busy {
                                 name.push_str(" · 处理中");
                             } else if view.state["waiting"] == true {
@@ -1578,6 +1612,139 @@ fn file_icon(ui: &mut Ui, name: &str, side: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_approval_is_visible_and_clickable_across_views() -> anyhow::Result<()> {
+        use reqwest::blocking::Client;
+        let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
+        let rt = tokio::runtime::Runtime::new()?;
+        let (host, origin) = rt.block_on(Server::start(true))?;
+        rt.block_on(host.configure("on", "127.0.0.1"))?;
+        let (peer, pin) = {
+            let room = host.room.lock().unwrap();
+            let session = room.session.as_ref().unwrap();
+            (
+                Peer {
+                    addr: (session.net.ip, session.port).into(),
+                    root: session.root.clone(),
+                    platform: "Windows",
+                },
+                room.pin.clone().unwrap(),
+            )
+        };
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, host.clone(), origin.clone());
+        let browser = Client::builder().no_proxy().build()?;
+        let web_state = || -> anyhow::Result<Value> {
+            let bytes = browser
+                .post(format!("{origin}/api/state"))
+                .header("Origin", &origin)
+                .header("X-Session", &host.admin)
+                .send()?
+                .error_for_status()?
+                .bytes()?;
+            Ok(serde_json::from_slice(&bytes)?)
+        };
+        let wait = |app: &mut App, ready: fn(&App) -> bool| {
+            let start = Instant::now();
+            loop {
+                app.poll(&ctx);
+                if ready(app) {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "desktop state timed out"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 620.))),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            )
+        };
+        let locate = |output: &FullOutput, label: &str| {
+            output.shapes.iter().find_map(|s| {
+                if let Shape::Text(t) = &s.shape
+                    && t.galley.text().contains(label)
+                {
+                    let pos = t.pos + t.galley.size() / 2.;
+                    if s.clip_rect.contains(pos) {
+                        return Some(pos);
+                    }
+                }
+                None
+            })
+        };
+        wait(&mut app, |a| a.views[0].state["pin"].is_string());
+        // A real native guest uses the same TLS listener as a second computer.
+        app.join(peer, pin);
+        wait(&mut app, |a| {
+            a.views[1].state["waiting"] == true && items(&a.views[0].state["requests"]).len() == 1
+        });
+        let state = web_state()?;
+        let code = value(&state["requests"][0]["code"]);
+        assert!(code.len() == 6 && app.views[1].state["code"] == code);
+        // Keep the guest worker alive, but first render a host with no tab bar.
+        let guest = app.views.pop().unwrap();
+        app.selected = 0;
+        // The transfer worker may be busy and its last HTTP snapshot stale.
+        app.views[0].state["requests"] = Value::Null;
+        app.views[0].busy = true;
+        let home = frame(&mut app, vec![]);
+        assert!(
+            locate(&home, "允许连接").is_some(),
+            "approval missing in local view"
+        );
+        assert!(locate(&home, code).is_some());
+        app.views.push(guest);
+        app.selected = 1;
+        let remote = frame(&mut app, vec![]);
+        assert!(
+            locate(&remote, "拒绝").is_some(),
+            "approval missing in remote view"
+        );
+        let pos = locate(&remote, "允许连接").expect("visible host approval");
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        wait(&mut app, |a| {
+            a.views.iter().all(|v| v.state["connected"] == true)
+        });
+        assert!(items(&web_state()?["requests"]).is_empty());
+        assert!(locate(&frame(&mut app, vec![]), "允许连接").is_none());
+        assert_eq!(app.selected, 1);
+        app.views[0].busy = false;
+        app.views[1].send(Command::Text("guest message".into()));
+        wait(&mut app, |a| {
+            a.views.iter().all(|v| items(&v.state["items"]).len() == 1)
+        });
+        for index in [0, 1] {
+            app.selected = index;
+            app.views[index].draft.text = true;
+            let output = frame(&mut app, vec![]);
+            assert!(locate(&output, "guest message").is_some());
+            assert_eq!(locate(&output, "撤回").is_some(), index == 1);
+        }
+        host.shutdown();
+        Ok(())
+    }
     // Connect the real UI workers to three independent loopback TLS hosts.
     // A browser-style phone already occupies one slot on the local host.
     #[test]
