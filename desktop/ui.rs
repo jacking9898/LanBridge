@@ -92,6 +92,36 @@ fn items(s: &Value) -> &[Value] {
 fn value(s: &Value) -> &str {
     s.as_str().unwrap_or("")
 }
+// Use the name already read on this desktop. The shared alias remains the
+// only editable value, so opening the rename dialog cannot publish this name.
+fn local_display<'a>(computer: Option<&'a str>, state: &'a Value) -> &'a str {
+    let alias = value(&state["self"]);
+    let custom = state["selfCustom"].as_bool().unwrap_or_else(|| {
+        // alpha.12 hosts only return the alias. Recognize their default labels.
+        let kind = if cfg!(windows) { "Windows " } else { "Mac " };
+        !alias.is_empty()
+            && !alias
+                .strip_prefix(kind)
+                .is_some_and(|n| n.len() >= 2 && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if custom && !alias.is_empty() {
+        alias
+    } else {
+        computer.unwrap_or(alias)
+    }
+}
+
+fn local_tab(computer: Option<&str>, count: usize) -> String {
+    let Some(name) = computer else {
+        return format!("本机 · {count} 台");
+    };
+    let mut short: String = name.chars().take(18).collect();
+    if short.len() < name.len() {
+        short.push('…');
+    }
+    format!("本机 · {short} · {count} 台")
+}
+
 pub fn size(n: u64) -> String {
     let mut v = n as f64;
     for unit in ["B", "KiB", "MiB", "GiB"] {
@@ -233,7 +263,36 @@ impl Workspace {
         }
     }
 
-    fn idle(&mut self, ui: &mut Ui) {
+    fn local_identity(&mut self, ui: &mut Ui, s: &Value) {
+        let alias = s["self"].as_str().filter(|_| self.remote.is_some());
+        let name = if alias.is_some() {
+            local_display(self.server.host_name.as_deref(), s)
+        } else {
+            self.server.host_name.as_deref().unwrap_or("")
+        };
+        if name.is_empty() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            hint(ui, "本机");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(alias) = alias
+                    && ui
+                        .link("改名")
+                        .on_hover_text("修改此共享区内的昵称")
+                        .clicked()
+                {
+                    ui.memory_mut(|m| m.request_focus(Id::new("device-name")));
+                    self.rename = Some((String::new(), alias.to_owned()));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(RichText::new(name).strong()).truncate())
+                        .on_hover_text(name);
+                });
+            });
+        });
+    }
+    fn idle(&mut self, ui: &mut Ui, s: &Value) {
         ui.horizontal(|ui| {
             icon(ui, Icon::Network, ICE);
             title(ui, "本机网络");
@@ -244,6 +303,7 @@ impl Workspace {
                 }
             });
         });
+        self.local_identity(ui, s);
         ui.add_space(3.);
         if self.networks.is_empty() {
             hint(ui, "未找到局域网。连接 Wi-Fi 或网线后刷新。");
@@ -459,7 +519,7 @@ impl Workspace {
             });
         }
     }
-    fn connection(&mut self, ui: &mut Ui, s: &Value) {
+    fn connection(&mut self, ui: &mut Ui, s: &Value, has_tabs: bool) {
         if let Some(addr) = &self.remote {
             title(
                 ui,
@@ -478,15 +538,7 @@ impl Workspace {
                 hint(ui, "请与主机核对数字");
                 ui.label(mono(value(&s["code"])).size(30.));
             }
-            if let Some(name) = s["self"].as_str() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(name);
-                    if ui.link("改名").clicked() {
-                        ui.memory_mut(|m| m.request_focus(Id::new("device-name")));
-                        self.rename = Some((String::new(), name.to_owned()));
-                    }
-                });
-            }
+            self.local_identity(ui, s);
             if action(ui, "断开本机", false) {
                 self.confirm = Some(("断开并撤回本机发送的内容？", Command::Leave))
             }
@@ -528,8 +580,11 @@ impl Workspace {
         }
         let collapsed = s["inviteCollapsed"] == true;
         if s["address"].is_null() && !collapsed {
-            self.idle(ui);
+            self.idle(ui, s);
             return;
+        }
+        if !has_tabs {
+            self.local_identity(ui, s);
         }
         let connected = s["connected"] == true;
         let full = items(&s["devices"]).len() >= crate::room::CAP;
@@ -1115,7 +1170,14 @@ impl Workspace {
                         } else {
                             ui.add(Label::new(name).truncate()).on_hover_text(name);
                         }
-                        hint(ui, format!("{}  ·  {}", value(&item["sender"]), size(len)));
+                        let sender = if remove {
+                            local_display(self.server.host_name.as_deref(), s)
+                        } else {
+                            value(&item["sender"])
+                        };
+                        let info = format!("{}  ·  {}", sender, size(len));
+                        ui.add(Label::new(RichText::new(&info).size(13.).color(MUTED)).truncate())
+                            .on_hover_text(info);
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if remove && transfer::item_action(ui, Icon::Undo, "撤回") {
@@ -1245,7 +1307,11 @@ impl Workspace {
                 .frame(panel())
                 .show(ctx, |ui| {
                     ui.set_width(330.);
-                    let label = ui.label("修改设备名称");
+                    let label = ui.label(if id.is_empty() {
+                        "修改共享昵称"
+                    } else {
+                        "修改设备名称"
+                    });
                     let field = ui
                         .add(
                             TextEdit::singleline(name)
@@ -1434,9 +1500,10 @@ impl App {
                         hint(ui, "共享区");
                         for (i, view) in self.views.iter().enumerate() {
                             let mut name = match view.remote {
-                                None => {
-                                    format!("本机 · {} 台", items(&view.state["devices"]).len())
-                                }
+                                None => local_tab(
+                                    view.server.host_name.as_deref(),
+                                    items(&view.state["devices"]).len(),
+                                ),
                                 Some(addr) => format!("{}", addr.ip()),
                             };
                             if i == 0 && reminder {
@@ -1446,8 +1513,8 @@ impl App {
                             } else if view.state["waiting"] == true {
                                 name.push_str(" · 申请中");
                             }
-                            if ui
-                                .add(
+                            let tab =
+                                ui.add(
                                     Button::new(
                                         RichText::new(name)
                                             .size(15.)
@@ -1455,10 +1522,14 @@ impl App {
                                     )
                                     .min_size(vec2(96., 32.))
                                     .selected(i == self.selected),
-                                )
-                                .clicked()
-                            {
+                                );
+                            if tab.clicked() {
                                 next = i;
+                            }
+                            if i == 0
+                                && let Some(full) = &view.server.host_name
+                            {
+                                tab.on_hover_text(full);
                             }
                         }
                     });
@@ -1657,7 +1728,7 @@ impl Workspace {
                                         if s.is_null() {
                                             ui.spinner();
                                         } else {
-                                            self.connection(ui, &s);
+                                            self.connection(ui, &s, tabs.len() > 1);
                                             self.nearby(ui, &s, tabs);
                                         }
                                     });
@@ -1728,6 +1799,32 @@ fn file_icon(ui: &mut Ui, name: &str, side: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn computer_name_and_shared_alias_are_distinct() {
+        let label = "Studio 笔记本";
+        let computer = Some(label);
+        let default = if cfg!(windows) {
+            "Windows 01"
+        } else {
+            "Mac 01"
+        };
+        let mut state = serde_json::json!({"self":default});
+        assert_eq!(local_display(computer, &state), label);
+        assert_eq!(local_display(None, &state), default);
+        state["self"] = Value::from("工作电脑");
+        assert_eq!(local_display(computer, &state), "工作电脑");
+        state["self"] = Value::from(default);
+        state["selfCustom"] = Value::Bool(true);
+        assert_eq!(local_display(computer, &state), default);
+        state["selfCustom"] = Value::Bool(false);
+        assert_eq!(local_display(computer, &state), label);
+        assert_eq!(local_tab(None, 0), "本机 · 0 台");
+        assert_eq!(
+            local_tab(Some(&"传".repeat(255)), 3),
+            format!("本机 · {}… · 3 台", "传".repeat(18))
+        );
+    }
+
     #[test]
     fn host_approval_is_visible_and_clickable_across_views() -> anyhow::Result<()> {
         use reqwest::blocking::Client;
@@ -1849,6 +1946,20 @@ mod tests {
         assert!(locate(&frame(&mut app, vec![]), "允许连接").is_none());
         assert_eq!(app.selected, 1);
         app.views[0].busy = false;
+        // Distinguish the local client name from the host name in this loopback test.
+        app.views[1].server.host_name = Some("Studio 笔记本".into());
+        let output = frame(&mut app, vec![]);
+        assert!(locate(&output, "Studio 笔记本").is_some());
+        assert!(locate(&output, "改名").is_some());
+        assert_eq!(app.views[1].state["selfCustom"], false);
+        assert!(!web_state()?.to_string().contains("Studio 笔记本"));
+        app.views[1].send(Command::Rename(String::new(), "工作电脑".into()));
+        wait(&mut app, |a| {
+            a.views[1].state["selfCustom"] == true && !a.views[1].busy
+        });
+        let output = frame(&mut app, vec![]);
+        assert!(locate(&output, "工作电脑").is_some());
+        assert!(locate(&output, "Studio 笔记本").is_none());
         app.views[1].send(Command::Text("guest message".into()));
         wait(&mut app, |a| {
             a.views.iter().all(|v| items(&v.state["items"]).len() == 1)
@@ -2035,7 +2146,7 @@ mod tests {
             };
             assert!(visible("附近的电脑"));
             assert!(visible("自动发现"));
-            assert!(visible("本机 · 1 台"));
+            assert!(visible("本机 · LanBridge Test · 1 台"));
             if i == 0 {
                 assert!(visible("暂停配对"));
                 assert!(visible(value(&app.views[i].state["address"])));

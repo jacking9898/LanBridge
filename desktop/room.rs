@@ -604,7 +604,10 @@ impl Room {
                 "speed":if p.updated.elapsed().as_secs()>5{0.0}else{p.offset as f64/seconds}})
             })
             .collect();
-        json!({"seal":1,"hostKey":self.host_key,"ownKey":self.key(who),"partSize":PART,"incoming":incoming,"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
+        // Only the requesting device needs to distinguish a chosen alias from
+        // the generated platform label. Never return a guest's private name here.
+        let self_custom = self.devices.iter().any(|d| d.id == who && d.custom);
+        json!({"selfCustom":self_custom,"seal":1,"hostKey":self.host_key,"ownKey":self.key(who),"partSize":PART,"incoming":incoming,"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
             "generation":self.generation,"inviteCollapsed":host && self.collapsed,"pin":host.then_some(&self.pin),"requests":requests,
             "recent":host.then_some(&self.recent),"logPath":(host&&!self.log_failed).then_some(&self.log),
             "inviteSeconds":left(self.invite),"seconds":left(self.expiry),"setupSeconds":left(self.invite),
