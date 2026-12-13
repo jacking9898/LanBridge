@@ -59,6 +59,9 @@ impl Part {
         {
             return Err(DENY);
         }
+        if !r.supports_size(&seal) {
+            return Err(conflicting("所选设备不支持此文件大小，请更新近传"));
+        }
         let completed = r
             .items
             .iter()
@@ -209,5 +212,23 @@ impl Drop for WriteLease {
         {
             p.busy = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parse_final_encrypted_block_at_16_gib() {
+        let id = room::secret();
+        let part = Part::parse(
+            &id,
+            &(LIMIT - PART).to_string(),
+            &LIMIT.to_string(),
+            PART + TAG,
+        )
+        .unwrap();
+        assert_eq!(part.offset + part.len - TAG, LIMIT);
+        assert!(Part::parse(&id, &LIMIT.to_string(), &(LIMIT + 1).to_string(), 1 + TAG).is_err());
     }
 }

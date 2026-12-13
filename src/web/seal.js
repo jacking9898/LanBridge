@@ -1,6 +1,7 @@
 'use strict';
 // LB1 content envelopes. Keep byte encodings in sync with desktop/seal.rs.
 const seal = (() => {
+ const fileLimit=16*1024**3;
  const enc = new TextEncoder();
  const decode = new TextDecoder('utf-8', {fatal:true,ignoreBOM:true});
  const curve = {name:'ECDH', namedCurve:'P-256'};
@@ -75,7 +76,7 @@ const seal = (() => {
  }
  async function open(me,env){
   if(!['file','text'].includes(env.kind)||!Number.isSafeInteger(env.size)||env.size<0||
-     env.size>(env.kind==='text'?16384:4294967296)||!/^[0-9a-f]{64}$/i.test(env.id))throw new Error('无效的加密内容');
+     env.size>(env.kind==='text'?16384:fileLimit)||!/^[0-9a-f]{64}$/i.test(env.id))throw new Error('无效的加密内容');
   const ctx=context(me.generation,env),info=ctx+'|'+me.pub;
   const wrapped=bytes(env.keys[me.pub]);
   const kek=await wrapKey(me,env.from,env.id,info);
@@ -118,5 +119,5 @@ const seal = (() => {
   }
   if(!stopped&&rid===revision){cache=next;identity=me}
  }
- return {clear,join,create,block,unlock,b64};
+ return {clear,join,create,block,unlock,b64,fileLimit};
 })();

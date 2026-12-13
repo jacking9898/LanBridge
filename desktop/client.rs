@@ -98,6 +98,7 @@ impl Api {
             .post("join", pin)
             .header("X-Device", name)
             .header("X-Public-Key", public)
+            .header("X-File-Limit", LIMIT)
             .header("X-LanBridge-Desktop", "1");
         if let Some(name) = computer {
             request = request.header("X-LanBridge-Computer", encode(name));
@@ -336,6 +337,68 @@ mod tests {
         server.shutdown();
         Ok(())
     }
+    #[test]
+    #[ignore = "Writes more than 8 GiB of temporary files"]
+    fn large_encrypted_transfer() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
+        let rt = tokio::runtime::Runtime::new()?;
+        let (server, _) = rt.block_on(Server::start(true))?;
+        rt.block_on(server.configure("on", "127.0.0.1"))?;
+        let (peer, pin) = {
+            let r = server.room.lock().unwrap();
+            let s = r.session.as_ref().unwrap();
+            (
+                Peer {
+                    addr: (s.net.ip, s.port).into(),
+                    root: s.root.clone(),
+                    platform: "Mac",
+                },
+                r.pin.clone().unwrap(),
+            )
+        };
+        let mut client = Api::connect(peer, &pin, None)?;
+        {
+            let mut r = server.room.lock().unwrap();
+            let id = r.requests()[0]["id"].as_str().unwrap().to_owned();
+            r.action("host", "allow", &id, "", "").unwrap();
+        }
+        let state = client.state()?;
+        let generation = state["generation"].as_str().unwrap();
+        client.targets = vec![state["hostKey"].as_str().unwrap().into()];
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("large.bin");
+        let dest = dir.path().join("copy.bin");
+        let length = room::LEGACY_LIMIT + 37;
+        let mut source = std::fs::File::create(&src)?;
+        source.set_len(length)?;
+        for offset in [0, room::LEGACY_LIMIT - 4, length - 8] {
+            source.seek(SeekFrom::Start(offset))?;
+            source.write_all(b"boundary")?;
+        }
+        drop(source);
+        client.upload(Source::Path(src.clone()), generation)?;
+        let state = client.state()?;
+        let item = &state["items"][0];
+        assert_eq!(item["size"], length);
+        client.save(item["id"].as_str().unwrap(), &dest, length, generation)?;
+        let mut original = std::fs::File::open(src)?;
+        let mut saved = std::fs::File::open(dest)?;
+        assert_eq!(saved.metadata()?.len(), length);
+        let mut a = vec![0; room::IO_BUFFER];
+        let mut b = vec![0; room::IO_BUFFER];
+        let mut remaining = length;
+        while remaining > 0 {
+            let n = remaining.min(a.len() as u64) as usize;
+            original.read_exact(&mut a[..n])?;
+            saved.read_exact(&mut b[..n])?;
+            assert!(a[..n] == b[..n]);
+            remaining -= n as u64;
+        }
+        server.shutdown();
+        Ok(())
+    }
+
     #[test]
     fn desktop_to_desktop() -> Result<()> {
         let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();

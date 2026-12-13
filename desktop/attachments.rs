@@ -171,7 +171,11 @@ pub fn prepare(input: Input) -> Result<Import> {
             for p in paths {
                 let info = p.metadata().context("文件无法访问，请重新选择或检查权限")?;
                 ensure!(info.is_file(), "文件夹请压缩后发送");
-                ensure!(info.len() <= room::LIMIT, "单个文件不能超过 4 GiB");
+                ensure!(
+                    info.len() <= room::LIMIT,
+                    "单个文件不能超过 {} GiB",
+                    room::LIMIT >> 30
+                );
                 let source = Source::Path(p.clone());
                 ensure!(room::filename(source.name()), "文件名无效，请更名后重试");
                 let thumb = if picture(source.name()) && info.len() <= MAX_COPY && files.len() < 12

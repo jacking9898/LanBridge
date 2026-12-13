@@ -226,6 +226,7 @@ async function main(){
  await phone.goto(base);await phone.fill('#code',pin2);await phone.click('#pair button');
  await admin.click('.allow');
  await admin.waitForSelector('#targets .recipient[aria-pressed=true]');
+ assert.match(await admin.innerText('#dropNote'),/16 GiB/);
  await admin.setInputFiles('#picker',{name,mimeType:'text/plain',buffer:body});
  await admin.getByText(name,{exact:true}).waitFor();
  await phone.getByText(name,{exact:true}).waitFor();
@@ -359,6 +360,12 @@ async function main(){
  };
  const invite=await readQr();
  assert.equal(invite,base+'/#'+pin2);
+ // Older desktops have no file limit header. Only selected peers should cap the transfer.
+ await laptop.route('**/api/join',route=>{
+  const headers=route.request().headers();
+  delete headers['x-file-limit'];
+  return route.continue({headers});
+ });
  await Promise.all([tablet.goto(invite),laptop.goto(invite)]);
  for(const page of [tablet,laptop])await page.waitForSelector('#verify');
  await admin.locator('.request').nth(1).waitFor();await shot(admin,'pending');
@@ -398,6 +405,7 @@ async function main(){
  await phone.fill('#text','定向文字');await phone.click('#sendText');
  await tablet.getByText('定向文字',{exact:true}).waitFor();
  await phone.click('#files');
+ assert.match(await phone.innerText('#dropNote'),/16 GiB/);
  const secretFile=Buffer.from('selected devices only');
  await phone.setInputFiles('#picker',{name:'定向文件.bin',mimeType:'application/octet-stream',buffer:secretFile});
  await tablet.getByText('定向文件.bin',{exact:true}).waitFor();
@@ -422,6 +430,12 @@ async function main(){
  await phone.waitForFunction(()=>document.getElementById('toast').hidden||!document.getElementById('toast').getClientRects().length).catch(()=>{});
  await shot(phone,'encrypted');
  for(const p of pages)await p.click('#everyone');
+ assert.match(await phone.innerText('#dropNote'),/4 GiB/);
+ assert.ok(await phone.evaluate(async()=>{
+  await send([{size:4*1024**3+1}]);
+  return document.getElementById('toast').textContent.includes('4 GiB');
+ }));
+ console.log('PASS file limit follows selected peer versions and blocks oversized sends before upload');
  await Promise.all(pages.map(async (p,n)=>{
   await p.click('#files');
   await p.setInputFiles('#picker',{name:'并发'+n+'.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(1048576+n,10+n)});

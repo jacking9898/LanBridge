@@ -115,11 +115,22 @@ fn local_tab(computer: Option<&str>, count: usize) -> String {
     let Some(name) = computer else {
         return format!("本机 · {count} 台");
     };
+    format!("本机 · {} · {count} 台", tab_name(name))
+}
+
+fn tab_name(name: &str) -> String {
     let mut short: String = name.chars().take(18).collect();
     if short.len() < name.len() {
         short.push('…');
     }
-    format!("本机 · {short} · {count} 台")
+    short
+}
+
+fn remote_tab(ip: std::net::IpAddr, host: Option<&str>) -> String {
+    match host.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{} · {ip}", tab_name(name)),
+        None => ip.to_string(),
+    }
 }
 
 pub fn size(n: u64) -> String {
@@ -834,6 +845,8 @@ impl Workspace {
         let recipients = items(&s["recipients"]);
         let loading = self.draft.loading.is_some();
         let queue = self.draft.queue.len();
+        let limit = crate::room::send_limit(s, &self.targets);
+        let oversized = self.draft.queue.iter().any(|f| f.len > limit);
         ui.horizontal(|ui| {
             for (text, name, g) in [(false, "文件", Icon::Folder), (true, "文字", Icon::Text)] {
                 ui.horizontal(|ui| {
@@ -880,9 +893,9 @@ impl Workspace {
                     hint(
                         ui,
                         if self.draft.text {
-                            "最多 16 KiB"
+                            "最多 16 KiB".to_owned()
                         } else {
-                            "单文件最大 4 GiB"
+                            format!("单文件最大 {} GiB", limit >> 30)
                         },
                     );
                 }
@@ -1075,7 +1088,10 @@ impl Workspace {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .add_enabled_ui(
-                                        active && !loading && !self.draft.queue.is_empty(),
+                                        active
+                                            && !loading
+                                            && !oversized
+                                            && !self.draft.queue.is_empty(),
                                         |ui| {
                                             button(
                                                 ui,
@@ -1114,7 +1130,12 @@ impl Workspace {
                 }
             }
         }
-        if s["waiting"] == true {
+        if active && oversized && !self.draft.text {
+            ui.colored_label(
+                RED,
+                "当前主机或所选收件人仅支持 4 GiB，请升级到 alpha.14 或更新版。",
+            );
+        } else if s["waiting"] == true {
             hint(
                 ui,
                 "请在对方电脑的近传窗口顶部核对数字并点「允许连接」。申请有效期 60 秒。",
@@ -1499,12 +1520,14 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         hint(ui, "共享区");
                         for (i, view) in self.views.iter().enumerate() {
+                            let computer = if view.remote.is_some() {
+                                view.state["hostName"].as_str()
+                            } else {
+                                view.server.host_name.as_deref()
+                            };
                             let mut name = match view.remote {
-                                None => local_tab(
-                                    view.server.host_name.as_deref(),
-                                    items(&view.state["devices"]).len(),
-                                ),
-                                Some(addr) => format!("{}", addr.ip()),
+                                None => local_tab(computer, items(&view.state["devices"]).len()),
+                                Some(addr) => remote_tab(addr.ip(), computer),
                             };
                             if i == 0 && reminder {
                                 name.push_str(" · 配对提醒");
@@ -1526,9 +1549,7 @@ impl App {
                             if tab.clicked() {
                                 next = i;
                             }
-                            if i == 0
-                                && let Some(full) = &view.server.host_name
-                            {
+                            if let Some(full) = computer {
                                 tab.on_hover_text(full);
                             }
                         }
@@ -1799,6 +1820,18 @@ fn file_icon(ui: &mut Ui, name: &str, side: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_tab_keeps_address_even_when_name_is_missing_or_long() {
+        let ip = "192.168.1.3".parse().unwrap();
+        assert_eq!(remote_tab(ip, Some(" JACKING ")), "JACKING · 192.168.1.3");
+        for host in [None, Some(""), Some("  ")] {
+            assert_eq!(remote_tab(ip, host), "192.168.1.3");
+        }
+        assert_eq!(
+            remote_tab(ip, Some(&"传".repeat(255))),
+            format!("{}… · 192.168.1.3", "传".repeat(18))
+        );
+    }
     #[test]
     fn computer_name_and_shared_alias_are_distinct() {
         let label = "Studio 笔记本";
@@ -2147,6 +2180,7 @@ mod tests {
             assert!(visible("附近的电脑"));
             assert!(visible("自动发现"));
             assert!(visible("本机 · LanBridge Test · 1 台"));
+            assert!(visible("LanBridge Test · 127.0.0.1"));
             if i == 0 {
                 assert!(visible("暂停配对"));
                 assert!(visible(value(&app.views[i].state["address"])));

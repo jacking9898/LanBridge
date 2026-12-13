@@ -14,7 +14,27 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const LIMIT: u64 = 4 << 30;
+pub const LEGACY_LIMIT: u64 = 4 << 30;
+pub const LIMIT: u64 = 16 << 30;
+
+// alpha.12 and alpha.13 do not advertise their limit and reject envelopes over 4 GiB.
+pub fn send_limit(state: &Value, targets: &[String]) -> u64 {
+    if state["connected"] != true {
+        return LIMIT;
+    }
+    let mut limit = state["fileLimit"]
+        .as_u64()
+        .unwrap_or(LEGACY_LIMIT)
+        .min(LIMIT);
+    if let Some(devices) = state["devices"].as_array() {
+        for device in devices {
+            if targets.iter().any(|key| device["key"] == *key) {
+                limit = limit.min(device["fileLimit"].as_u64().unwrap_or(LEGACY_LIMIT));
+            }
+        }
+    }
+    limit
+}
 pub const PART: u64 = 4 << 20;
 pub const IO_BUFFER: usize = 512 << 10;
 pub const CAP: usize = 3;
@@ -34,6 +54,7 @@ fn left(end: Instant) -> u64 {
 }
 
 pub struct Device {
+    file_limit: u64,
     key: String,
     id: String,
     token: String,
@@ -328,6 +349,11 @@ impl Room {
     pub fn addressed(&self, who: &str, e: &Envelope) -> bool {
         self.key(who).is_some_and(|k| e.keys.contains_key(k))
     }
+    pub fn supports_size(&self, e: &Envelope) -> bool {
+        self.devices
+            .iter()
+            .all(|d| !e.keys.contains_key(&d.key) || e.size <= d.file_limit)
+    }
     pub fn accepts(&self, who: &str, e: &Envelope) -> bool {
         self.key(who) == Some(e.from.as_str())
             && e.valid()
@@ -345,6 +371,7 @@ impl Room {
         nickname: &str,
         desktop: bool,
         key: &str,
+        file_limit: u64,
     ) -> Result<Value, &'static str> {
         if self.devices.len() + self.pending.len() >= CAP {
             return Err("3 个接入名额已满");
@@ -407,6 +434,7 @@ impl Room {
         let token = secret();
         let reply = json!({"token":token,"code":check,"seal":1});
         self.pending.push(Device {
+            file_limit: file_limit.clamp(LEGACY_LIMIT, LIMIT),
             key: key.to_owned(),
             id: secret(),
             token,
@@ -556,7 +584,12 @@ impl Room {
             && self.items.iter().map(|i| i.size).sum::<u64>() + held + size <= 2 * LIMIT
     }
     pub fn required_space(&self, size: u64) -> u64 {
-        size + self.parts.values().map(|p| p.size - p.offset).sum::<u64>()
+        seal::wire_size(size)
+            + self
+                .parts
+                .values()
+                .map(|p| seal::wire_size(p.size - p.offset))
+                .sum::<u64>()
     }
     pub fn requests(&self) -> Vec<Value> {
         self.pending
@@ -580,7 +613,7 @@ impl Room {
             .devices
             .iter()
             .map(|d| {
-                json!({"key":d.key,"id":host.then_some(&d.id),"mine":who==d.id,
+                json!({"fileLimit":d.file_limit,"key":d.key,"id":host.then_some(&d.id),"mine":who==d.id,
             "name":d.display(host),"kind":d.kind,"ip":(host||who==d.id).then_some(d.ip)})
             })
             .collect();
@@ -607,7 +640,7 @@ impl Room {
         // Only the requesting device needs to distinguish a chosen alias from
         // the generated platform label. Never return a guest's private name here.
         let self_custom = self.devices.iter().any(|d| d.id == who && d.custom);
-        json!({"selfCustom":self_custom,"seal":1,"hostKey":self.host_key,"ownKey":self.key(who),"partSize":PART,"incoming":incoming,"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
+        json!({"fileLimit":LIMIT,"selfCustom":self_custom,"seal":1,"hostKey":self.host_key,"ownKey":self.key(who),"partSize":PART,"incoming":incoming,"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
             "generation":self.generation,"inviteCollapsed":host && self.collapsed,"pin":host.then_some(&self.pin),"requests":requests,
             "recent":host.then_some(&self.recent),"logPath":(host&&!self.log_failed).then_some(&self.log),
             "inviteSeconds":left(self.invite),"seconds":left(self.expiry),"setupSeconds":left(self.invite),
@@ -664,6 +697,7 @@ mod tests {
                 nickname,
                 false,
                 &seal::public(&seal::generate()),
+                LEGACY_LIMIT,
             )
             .unwrap();
             let id = r.pending.last().unwrap().id.clone();
@@ -691,6 +725,25 @@ mod tests {
         let d = connect(&mut room, "K", "主机");
         room.set_network_name(&a, "stale");
         assert_eq!(room.state(&d)["self"], "安卓手机 04");
+    }
+    #[test]
+    fn file_limits_follow_only_the_selected_recipients_and_host() {
+        let large = String::from("new");
+        let old = String::from("old");
+        let mut state =
+            json!({"connected":true,"devices":[{"key":"new","fileLimit":LIMIT},{"key":"old"}]});
+        assert_eq!(
+            send_limit(&state, std::slice::from_ref(&large)),
+            LEGACY_LIMIT
+        );
+        state["fileLimit"] = json!(LIMIT);
+        assert_eq!(send_limit(&state, std::slice::from_ref(&large)), LIMIT);
+        assert_eq!(send_limit(&state, &[large, old]), LEGACY_LIMIT);
+        let room = Room::new(true);
+        assert_eq!(LIMIT, 16_u64 << 30);
+        assert!(room.has_capacity(32_u64 << 30));
+        assert!(!room.has_capacity((32_u64 << 30) + 1));
+        assert_eq!(room.required_space(LIMIT), LIMIT + 4096 * seal::TAG);
     }
     #[test]
     fn safe_filenames() {

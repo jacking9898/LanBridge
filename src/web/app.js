@@ -96,6 +96,7 @@ async function api(op,value='',body=null){
  const headers={'X-Session':key,'X-Value':value,'X-Generation':state?.generation||''};
  if(op==='join'){
   headers['X-Public-Key']=await seal.join();
+  headers['X-File-Limit']=String(seal.fileLimit);
   Object.assign(headers,await deviceHeaders());
   if(/^\d{6}$/.test(fragment)&&!state)Object.assign(headers,initialTimings);
  }
@@ -206,6 +207,14 @@ function recipients(s){
  show('audience',!!users.length);show('everyone',users.length>1);
 }
 $('everyone').onclick=()=>{selected=new Set(state.recipients.map(d=>d.key));controls()};
+function sendLimit(){
+ const legacy=4*1024**3;
+ let limit=Math.min(seal.fileLimit,state.fileLimit||legacy);
+ for(const device of state.devices){
+  if(selected.has(device.key))limit=Math.min(limit,device.fileLimit||legacy);
+ }
+ return limit;
+}
 function controls(){
  const enabled=state?.connected&&selected.size>0;
  $('everyone').disabled=busy;
@@ -216,7 +225,7 @@ function controls(){
  $('drop').disabled=$('sendText').disabled=busy||!enabled;
  $('text').disabled=!state?.connected;
  set('dropTitle',busy?'正在传输…':!enabled?(state?.connected?'请选择收件人':'请先连接设备'):host?'选择或拖放文件':'选择照片或文件');
- set('dropNote',enabled?'可多选 · 单个文件最大 4 GiB':'仅发送方和所选收件人可以解密');
+ set('dropNote',enabled?'可多选 · 单个文件最大 '+size(sendLimit()):'仅发送方和所选收件人可以解密');
 }
 function deviceInfo(d){
  const info=make('div','info');
@@ -528,7 +537,6 @@ function postPart(task,env,header,piece,offset,report){
  });
 }
 async function upload(file,index,task){
- if(file.size>4*1024**3)throw new Error('单个文件不能超过 4 GiB');
  const report=meter(index+' · '+file.name,file.size);
  report(0);ensureActive(task);
  const step=state.partSize;
@@ -553,6 +561,10 @@ async function upload(file,index,task){
 }
 async function send(files){
  if(busy||$('drop').disabled||!files.length)return;
+ const limit=sendLimit();
+ if(files.some(f=>f.size>limit)){
+  return toast(limit<seal.fileLimit?'主机或所选收件人仅支持 4 GiB，请升级近传':'单个文件不能超过 '+size(limit));
+ }
  const task=beginTransfer();
  let n=0;
  try{

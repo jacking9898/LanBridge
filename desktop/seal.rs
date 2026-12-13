@@ -72,7 +72,7 @@ pub struct Content {
     context: String,
 }
 impl Content {
-    // Counter 0 authenticates metadata. File chunks use counters 1..=1024.
+    // Counter 0 authenticates metadata. File chunks use counters starting at 1.
     pub fn block(&self, counter: u64, bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
         let mut iv = [0; 12];
         iv[4..].copy_from_slice(&counter.to_be_bytes());

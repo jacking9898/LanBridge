@@ -326,6 +326,7 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
                     &hint("x-device-nickname"),
                     desktop,
                     h("x-public-key"),
+                    h("x-file-limit").parse().unwrap_or(room::LEGACY_LIMIT),
                 )
                 .map_err(conflicting)?;
             r.record("申请响应 HTTP 200");
