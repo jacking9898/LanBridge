@@ -95,7 +95,7 @@ fn main() -> Result<()> {
                 contents.join("Info.plist"),
                 include_str!("../mac/Info.plist")
                     .replace("__VERSION__", version)
-                    .replace("__BUILD__", version.split('-').next().unwrap()),
+                    .replace("__BUILD__", &version.replace("-alpha.", "a")),
             )?;
             run(Command::new("/usr/bin/codesign")
                 .args(["--force", "--sign", "-", "--timestamp=none"])

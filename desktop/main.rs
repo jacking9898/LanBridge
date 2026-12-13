@@ -22,10 +22,12 @@ fn main() -> anyhow::Result<()> {
         println!("{url}");
         runtime.block_on(server.exit.cancelled());
     } else {
-        let ico = include_bytes!("../src/LanBridge.ico");
-        let entry = 6 + 16 * (u16::from_le_bytes([ico[4], ico[5]]) as usize - 1);
-        let start = u32::from_le_bytes(ico[entry + 12..entry + 16].try_into()?) as usize;
-        let icon = eframe::icon_data::from_png_bytes(&ico[start..])?;
+        // On macOS, leave the bundle's Retina ICNS in control of the Dock.
+        // An omitted icon would make eframe install its own default instead.
+        #[cfg(target_os = "macos")]
+        let icon = eframe::egui::IconData::default();
+        #[cfg(windows)]
+        let icon = windows_icon()?;
 
         let options = eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
@@ -45,4 +47,28 @@ fn main() -> anyhow::Result<()> {
     }
     server.shutdown();
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn windows_icon() -> image::ImageResult<eframe::egui::IconData> {
+    // The ICO decoder selects the best frame regardless of directory order.
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../src/LanBridge.ico"),
+        image::ImageFormat::Ico,
+    )?
+    .into_rgba8();
+    let (width, height) = image.dimensions();
+    Ok(eframe::egui::IconData {
+        width,
+        height,
+        rgba: image.into_raw(),
+    })
+}
+
+#[test]
+fn window_icon_has_high_resolution_and_transparency() {
+    let icon = windows_icon().unwrap();
+    assert_eq!((icon.width, icon.height), (256, 256));
+    assert_eq!(icon.rgba[3], 0);
+    assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
 }

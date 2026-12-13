@@ -1,6 +1,6 @@
 # 近传 · LanBridge
 
-2.0.0-alpha.4 是面向 Windows x64 和 Apple Silicon Mac 的 Rust 桌面预览版。双击应用会打开原生窗口。电脑可以在局域网自动发现其他近传主机，手机可以扫码用浏览器收发文件和文字。桌面端无需安装 .NET、WebView、Node.js 或 Python。
+2.0.0-alpha.5 是面向 Windows x64 和 Apple Silicon Mac 的 Rust 桌面预览版。双击应用会打开原生窗口。电脑可以在局域网自动发现其他近传主机，手机可以扫码用浏览器收发文件和文字。桌面端无需安装 .NET、WebView、Node.js 或 Python。
 
 ## 启动和升级
 
@@ -108,7 +108,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --release --locked
 ```
 
-Mac 上使用系统的 codesign、zip 和 unzip 签名打包。Windows 原生构建需要 MSVC 和系统 tar.exe。分别执行对应平台的命令。
+Mac 上使用系统的 codesign、zip 和 unzip 签名打包。Windows 原生构建需要 MSVC、Windows SDK 的 rc.exe 和系统 tar.exe。GNU x64 构建需要 windres，可用 WINDRES 指定路径。Windows 窗口图标和 EXE 资源共用 src/LanBridge.ico，Mac Dock 使用应用包内的 mac/LanBridge.icns。分别执行对应平台的命令。
 
 ```sh
 cargo run --release --locked --example package -- aarch64-apple-darwin target/release/LanBridge

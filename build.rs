@@ -1,11 +1,12 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=mac/Enclave.swift");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
-        return;
-    }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => return windows_icon(&out),
+        Ok("macos") => println!("cargo:rerun-if-changed=mac/Enclave.swift"),
+        _ => return,
+    }
     let sdk = Command::new("xcrun")
         .arg("--show-sdk-path")
         .output()
@@ -61,4 +62,51 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static=LanBridgeEnclave");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+}
+
+// Explorer and pinned shortcuts read the EXE resource before a window exists.
+fn windows_icon(out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=src/LanBridge.ico");
+    println!("cargo:rerun-if-changed=src/LanBridge.rc");
+    let script = "src/LanBridge.rc";
+    let resource = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rerun-if-env-changed=RC");
+        let compiler = env::var_os("RC")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let sdk =
+                    find_msvc_tools::find_windows_sdk(&env::var("CARGO_CFG_TARGET_ARCH").ok()?)?;
+                sdk.path()
+                    .map(|dir| dir.join("rc.exe"))
+                    .find(|path| path.is_file())
+            })
+            .unwrap_or_else(|| "rc.exe".into());
+        let file = out.join("LanBridge.res");
+        let status = Command::new(compiler)
+            .args(["/nologo", "/fo"])
+            .arg(&file)
+            .arg(script)
+            .status()
+            .expect("Install the Windows SDK resource compiler or set RC");
+        assert!(
+            status.success(),
+            "Failed to compile the Windows icon with rc.exe"
+        );
+        file
+    } else {
+        println!("cargo:rerun-if-env-changed=WINDRES");
+        let file = out.join("LanBridge.o");
+        let compiler = env::var_os("WINDRES").unwrap_or_else(|| "windres".into());
+        let status = Command::new(compiler)
+            .args(["-F", "pe-x86-64", "-O", "coff", "-i", script, "-o"])
+            .arg(&file)
+            .status()
+            .expect("Install MinGW windres or set WINDRES");
+        assert!(
+            status.success(),
+            "Failed to compile the Windows icon with windres"
+        );
+        file
+    };
+    println!("cargo:rustc-link-arg-bin=LanBridge={}", resource.display());
 }

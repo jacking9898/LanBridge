@@ -1,6 +1,6 @@
 [package]
 name = "lanbridge"
-version = "2.0.0-alpha.4"
+version = "2.0.0-alpha.5"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -12,10 +12,13 @@ name = "LanBridge"
 path = "desktop/main.rs"
 
 
+[build-dependencies]
+find-msvc-tools = "0.1.18"
+
 [dependencies]
 anyhow = "1"
 arboard = "3.7"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico"] }
 
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow"] }
 if-addrs = "0.14"
