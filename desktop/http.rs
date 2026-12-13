@@ -300,6 +300,9 @@ async fn dispatch(ep: &Endpoint, ip: Ipv4Addr, req: Request<Body>) -> Result<Res
         {
             return Ok(Json(state).into_response());
         }
+        if !ep.host && op == "leave" && r.cancel_request(token, ip) {
+            return Ok(().into_response());
+        }
         let owner = if ep.host {
             "host"
         } else {

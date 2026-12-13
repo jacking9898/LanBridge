@@ -5,17 +5,14 @@ use crate::{
 };
 use crate::{
     client::{self, Command, Update},
-    lan::{self, Nearby, Peer},
+    lan::{self, Offer, Peer},
     server::Server,
 };
 use eframe::egui::{Frame, *};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::{
-    sync::{
-        Arc, Mutex,
-        mpsc::{Receiver, Sender},
-    },
+    sync::{Arc, mpsc::Receiver},
     time::{Duration, Instant},
 };
 struct Queued {
@@ -34,17 +31,22 @@ struct Draft {
     paste_seen: bool,
 }
 pub struct App {
-    server: Server,
     url: String,
+    views: Vec<Workspace>,
+    selected: usize,
+}
+struct Workspace {
+    server: Server,
+    generation: String,
+    pending_join: Option<(Peer, String)>,
     state: Value,
-    remote: Option<String>,
+    remote: Option<std::net::SocketAddr>,
     networks: Vec<lan::Network>,
     nic: usize,
-    nearby: Arc<Mutex<Nearby>>,
     peer: Option<Peer>,
     pin: String,
     verified: bool,
-    tx: Sender<Command>,
+    tx: client::Commands,
     rx: Receiver<Update>,
     busy: bool,
     unlocking: bool,
@@ -102,22 +104,63 @@ impl App {
     pub fn new(ctx: &Context, server: Server, origin: String) -> Self {
         font(ctx);
         let url = format!("{origin}/#{}", server.admin);
-        let (tx, rx) = client::worker(server.clone(), origin);
-        let networks = lan::networks(server.test);
-        let nearby = if server.test {
-            Default::default()
+        let target = client::Target::Local {
+            origin,
+            token: server.admin.clone(),
+        };
+        Self {
+            url,
+            views: vec![Workspace::new(server, target)],
+            selected: 0,
+        }
+    }
+    fn join(&mut self, peer: Peer, pin: String) {
+        if let Some(i) = self.views.iter().position(|v| v.remote == Some(peer.addr)) {
+            self.selected = i;
+            return;
+        }
+        let server = self.views[0].server.clone();
+        self.views
+            .push(Workspace::new(server, client::Target::Remote(peer, pin)));
+        self.selected = self.views.len() - 1;
+    }
+    fn poll(&mut self, ctx: &Context) {
+        for i in (0..self.views.len()).rev() {
+            if let Some(reason) = self.views[i].poll(ctx) {
+                if i > 0 {
+                    self.views.remove(i);
+                    if i == self.selected {
+                        self.selected = 0;
+                    } else if i < self.selected {
+                        self.selected -= 1;
+                    }
+                }
+                self.views[self.selected].tell(reason);
+            }
+        }
+    }
+}
+impl Workspace {
+    fn new(server: Server, target: client::Target) -> Self {
+        let remote = match &target {
+            client::Target::Local { .. } => None,
+            client::Target::Remote(peer, _) => Some(peer.addr),
+        };
+        let (tx, rx) = client::worker(target);
+        let networks = if remote.is_none() {
+            lan::networks(server.test)
         } else {
-            lan::discover()
+            Vec::new()
         };
         Self {
             server,
-            url,
             tx,
             rx,
             networks,
-            nearby,
             state: Value::Null,
-            remote: None,
+            remote,
+            generation: String::new(),
+            pending_join: None,
             peer: None,
             pin: String::new(),
             verified: false,
@@ -140,7 +183,7 @@ impl App {
         if !self.busy {
             self.unlocking = cfg!(target_os = "macos")
                 && matches!(&cmd, Command::Act("on" | "trust" | "certificate", _));
-            self.busy = self.tx.send(cmd).is_ok();
+            self.busy = self.tx.send((cmd, self.generation.clone())).is_ok();
             self.notice = None
         }
     }
@@ -214,34 +257,97 @@ impl App {
                 self.act("certificate", &ip)
             }
         }
-        ui.add_space(9.);
+    }
+    fn nearby(&mut self, ui: &mut Ui, s: &Value, tabs: &[Option<std::net::SocketAddr>]) {
+        ui.add_space(7.);
         ui.separator();
         ui.add_space(4.);
+        let (peers, failed) = {
+            let n = self.server.nearby.lock().unwrap();
+            (n.peers.clone(), n.failed)
+        };
         ui.horizontal(|ui| {
             icon(ui, Icon::Screen, ICE);
             title(ui, "附近的电脑");
-        });
-        let (peers, failed) = {
-            let n = self.nearby.lock().unwrap();
-            (n.peers.clone(), n.failed)
-        };
-        if failed {
-            hint(ui, "未能启动发现服务，请检查是否重复打开了近传。")
-        } else if peers.is_empty() {
-            radar(ui);
-            ui.vertical_centered(|ui| {
-                ui.label("正在搜索设备");
-                hint(ui, "在另一台电脑上开启配对");
-            });
-        } else {
-            for peer in peers {
-                let name = format!("{}   {}", peer.platform, peer.addr.ip());
-                if button(ui, Icon::Screen, &name, false, ui.available_width()).clicked() {
-                    self.peer = Some(peer);
-                    self.verified = false;
-                    self.pin.clear()
-                }
+            if !peers.is_empty() {
+                tag(ui, &peers.len().to_string(), ICE)
             }
+        });
+        if failed {
+            hint(ui, "发现服务异常，请检查网络权限或重复运行的近传。");
+        } else if peers.is_empty() {
+            if self.remote.is_none() && s["address"].is_null() && s["enrollment"].is_null() {
+                radar(ui);
+            }
+            hint(ui, "正在搜索… 在同一局域网的电脑上打开近传。");
+        }
+        for device in peers {
+            let requested = device.requested()
+                && self.remote.is_none()
+                && s["address"].is_null()
+                && s["enrollment"].is_null();
+            let open = tabs.iter().flatten().any(|addr| addr.ip() == device.ip);
+            let notified = device.notified();
+            let name = format!("{}  ·  {}", device.platform, device.ip);
+            ui.push_id(device.ip, |ui| {
+                Frame::new()
+                    .fill(RAISED)
+                    .inner_margin(9.)
+                    .corner_radius(9.)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(name).size(14.));
+                            if open {
+                                ui.colored_label(MINT, "已打开");
+                            } else if tabs.len() > crate::room::CAP {
+                                hint(ui, "远程共享已满");
+                            } else {
+                                match device.offer {
+                                    Offer::Ready(peer) => {
+                                        if ui.link("连接").clicked() {
+                                            self.peer = Some(peer);
+                                            self.verified = false;
+                                            self.pin.clear();
+                                        }
+                                    }
+                                    Offer::Idle if notified => hint(ui, "已提醒"),
+                                    Offer::Idle => {
+                                        if ui
+                                            .link("提醒配对")
+                                            .on_hover_text("请对方开启配对，不会自动共享文件")
+                                            .clicked()
+                                        {
+                                            let result = self
+                                                .server
+                                                .nearby
+                                                .lock()
+                                                .unwrap()
+                                                .notify(device.ip);
+                                            if result.is_err() {
+                                                self.tell("提醒未发出，请让对方开启配对");
+                                            }
+                                        }
+                                    }
+                                    Offer::Busy => hint(ui, "暂不接入"),
+                                }
+                            }
+                        });
+                        if requested {
+                            hint(ui, "对方希望你开启配对");
+                            if ui.button("开启本机配对").clicked() {
+                                let net = lan::networks(self.server.test)
+                                    .into_iter()
+                                    .find(|n| n.accepts(device.ip));
+                                if let Some(net) = net {
+                                    self.act("on", &net.ip.to_string());
+                                } else {
+                                    self.tell("网卡已变化，请刷新后重试");
+                                }
+                            }
+                        }
+                    });
+            });
         }
     }
     fn connection(&mut self, ui: &mut Ui, s: &Value) {
@@ -254,7 +360,7 @@ impl App {
                     "已连接主机"
                 },
             );
-            ui.label(mono(addr.trim_start_matches("https://")));
+            ui.label(mono(addr.to_string()));
             if s["waiting"] == true {
                 hint(ui, "请与主机核对数字");
                 ui.label(mono(value(&s["code"])).size(30.));
@@ -442,7 +548,10 @@ impl App {
     fn paste(&mut self, ctx: &Context) {
         match attachments::clipboard() {
             Ok(Input::Text(t))
-                if self.draft.text && ctx.memory(|m| m.has_focus(Id::new("composer"))) =>
+                if self.draft.text
+                    && ctx.memory(|m| {
+                        m.has_focus(Id::new(("composer", self.remote, &self.generation)))
+                    }) =>
             {
                 // Leave the original egui paste event to TextEdit.
                 if t.len() > 16384 {
@@ -546,7 +655,7 @@ impl App {
         ui.add_space(3.);
         if self.draft.text {
             let field = TextEdit::multiline(&mut self.message)
-                .id(Id::new("composer"))
+                .id(Id::new(("composer", self.remote, &self.generation)))
                 .desired_rows(7)
                 .desired_width(f32::INFINITY)
                 .margin(Margin::same(12))
@@ -753,7 +862,7 @@ impl App {
             title(ui, "共享区");
             tag(ui, &list.len().to_string(), ICE);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                hint(ui, "所有已授权设备可见")
+                hint(ui, "当前共享区内的设备可见")
             });
         });
         ui.separator();
@@ -857,7 +966,7 @@ impl App {
                         {
                             self.peer = None;
                             let pin = std::mem::take(&mut self.pin);
-                            self.send(Command::Join(peer, pin))
+                            self.pending_join = Some((peer, pin))
                         }
                         if ui.button("取消").clicked() {
                             self.peer = None;
@@ -931,16 +1040,145 @@ impl eframe::App for App {
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         Rgba::from(BG).to_array()
     }
-
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.server.exit.is_cancelled() {
+        if self.views[0].server.exit.is_cancelled() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(250));
+        self.poll(ctx);
+        self.show(ctx);
+    }
+}
+impl App {
+    fn show(&mut self, ctx: &Context) {
+        let active = &mut self.views[self.selected];
+        TopBottomPanel::top("title")
+            .exact_height(72.)
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(26, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    brand(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(
+                            ui,
+                            Icon::Globe,
+                            if active.remote.is_some() {
+                                "本机网页版"
+                            } else {
+                                "打开网页版"
+                            },
+                            false,
+                            0.,
+                        )
+                        .clicked()
+                            && webbrowser::open(&self.url).is_err()
+                        {
+                            active.tell("无法打开默认浏览器")
+                        }
+                        let s = &active.state;
+                        let (status, tint) = if let Some(addr) = active.remote {
+                            (
+                                format!(
+                                    "{} · {}",
+                                    addr.ip(),
+                                    if s["waiting"] == true {
+                                        "等待确认"
+                                    } else if s["connected"] == true {
+                                        "已连接"
+                                    } else {
+                                        "连接中"
+                                    }
+                                ),
+                                ICE,
+                            )
+                        } else if s["connected"] == true {
+                            (format!("已连接 {} 台", items(&s["devices"]).len()), MINT)
+                        } else if s["pin"].is_string() {
+                            ("等待配对".into(), ICE)
+                        } else if s["waiting"] == true {
+                            ("等待确认".into(), ICE)
+                        } else {
+                            ("未连接".into(), MUTED)
+                        };
+                        tag(ui, &format!("●  {status}"), tint);
+                    });
+                });
+            });
+        let tabs: Vec<_> = self.views.iter().map(|v| v.remote).collect();
+        let mut next = self.selected;
+        if tabs.len() > 1 {
+            let reminder = self.views[0]
+                .server
+                .nearby
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|p| p.requested());
+            TopBottomPanel::top("rooms")
+                .frame(
+                    Frame::new()
+                        .fill(PANEL)
+                        .inner_margin(Margin::symmetric(20, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        hint(ui, "共享区");
+                        for (i, view) in self.views.iter().enumerate() {
+                            let mut name = match view.remote {
+                                None => {
+                                    format!("本机 · {} 台", items(&view.state["devices"]).len())
+                                }
+                                Some(addr) => format!("{}", addr.ip()),
+                            };
+                            if i == 0 && reminder {
+                                name.push_str(" · 配对提醒");
+                            } else if !items(&view.state["requests"]).is_empty() {
+                                name.push_str(" · 待确认");
+                            } else if view.busy {
+                                name.push_str(" · 处理中");
+                            } else if view.state["waiting"] == true {
+                                name.push_str(" · 申请中");
+                            }
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(name)
+                                            .size(15.)
+                                            .color(if i == self.selected { ICE } else { INK }),
+                                    )
+                                    .min_size(vec2(96., 32.))
+                                    .selected(i == self.selected),
+                                )
+                                .clicked()
+                            {
+                                next = i;
+                            }
+                        }
+                    });
+                });
+        }
+        let view = &mut self.views[self.selected];
+        view.draw(ctx, &tabs);
+        if let Some((peer, pin)) = view.pending_join.take() {
+            self.join(peer, pin);
+        } else {
+            self.selected = next;
+        }
+    }
+}
+
+impl Workspace {
+    fn poll(&mut self, ctx: &Context) -> Option<String> {
         while let Ok(update) = self.rx.try_recv() {
             match update {
-                Update::State(s, remote) => {
+                Update::Closed(reason) => return Some(reason),
+                Update::State(s) => {
                     if self.state["generation"] != s["generation"] {
                         if self.state["connected"] == true || self.state["pin"].is_string() {
                             self.message.clear();
@@ -966,8 +1204,8 @@ impl eframe::App for App {
                     {
                         self.invite_open = false;
                     }
+                    self.generation = value(&s["generation"]).to_owned();
                     self.state = s;
-                    self.remote = remote;
                 }
                 Update::Notice(msg) => self.tell(msg),
                 Update::Image(img) => {
@@ -1017,6 +1255,9 @@ impl eframe::App for App {
                 _ => {}
             }
         }
+        None
+    }
+    fn draw(&mut self, ctx: &Context, tabs: &[Option<std::net::SocketAddr>]) {
         let modal = self.rename.is_some()
             || self.confirm.is_some()
             || self.peer.is_some()
@@ -1038,46 +1279,6 @@ impl eframe::App for App {
             }
         }
         let s = self.state.take();
-        TopBottomPanel::top("title")
-            .exact_height(72.)
-            .frame(
-                Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(26, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    brand(ui);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(
-                            ui,
-                            Icon::Globe,
-                            if self.remote.is_some() {
-                                "本机网页版"
-                            } else {
-                                "打开网页版"
-                            },
-                            false,
-                            0.,
-                        )
-                        .clicked()
-                            && webbrowser::open(&self.url).is_err()
-                        {
-                            self.tell("无法打开默认浏览器")
-                        }
-                        let (status, tint) = if s["connected"] == true {
-                            (format!("已连接 {} 台", items(&s["devices"]).len()), MINT)
-                        } else if s["pin"].is_string() {
-                            ("等待配对".into(), ICE)
-                        } else if s["waiting"] == true {
-                            ("等待确认".into(), ICE)
-                        } else {
-                            ("未连接".into(), MUTED)
-                        };
-                        tag(ui, &format!("●  {status}"), tint);
-                    });
-                });
-            });
         TopBottomPanel::bottom("status")
             .exact_height(42.)
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(24, 5)))
@@ -1124,13 +1325,14 @@ impl eframe::App for App {
                                 ui.set_height(h - 38.);
                                 ui.spacing_mut().item_spacing.x = 9.;
                                 ScrollArea::vertical()
-                                    .id_salt("network-scroll")
+                                    .id_salt(("network-scroll", self.remote))
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         if s.is_null() {
                                             ui.spinner();
                                         } else {
-                                            self.connection(ui, &s)
+                                            self.connection(ui, &s);
+                                            self.nearby(ui, &s, tabs);
                                         }
                                     });
                             });
@@ -1141,7 +1343,7 @@ impl eframe::App for App {
                                 ui.set_height(h - 38.);
                                 ui.spacing_mut().item_spacing.x = 10.;
                                 ScrollArea::vertical()
-                                    .id_salt("files-scroll")
+                                    .id_salt(("files-scroll", self.remote))
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| self.sharing(ui, &s));
                             });
@@ -1200,6 +1402,156 @@ fn file_icon(ui: &mut Ui, name: &str, side: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Connect the real UI workers to three independent loopback TLS hosts.
+    // A browser-style phone already occupies one slot on the local host.
+    #[test]
+    fn phone_and_remote_desktops_are_independent() -> anyhow::Result<()> {
+        use reqwest::{Certificate, blocking::Client};
+        let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
+        let rt = tokio::runtime::Runtime::new()?;
+        let start = || -> anyhow::Result<_> {
+            let (server, origin) = rt.block_on(Server::start(true))?;
+            rt.block_on(server.configure("on", "127.0.0.1"))?;
+            let room = server.room.lock().unwrap();
+            let session = room.session.as_ref().unwrap();
+            let peer = Peer {
+                addr: (session.net.ip, session.port).into(),
+                root: session.root.clone(),
+                platform: "Mac",
+            };
+            let pin = room.pin.clone().unwrap();
+            drop(room);
+            Ok((server, origin, peer, pin))
+        };
+        fn allow(server: &Server) {
+            let mut room = server.room.lock().unwrap();
+            let id = room.state("host")["requests"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            room.action("host", "allow", &id, "", "").unwrap();
+        }
+        fn until(app: &mut App, ctx: &Context, ready: impl Fn(&App) -> bool) {
+            let start = Instant::now();
+            loop {
+                app.poll(ctx);
+                if ready(app) {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "session did not reach expected state"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let (home, origin, phone_host, pin) = start()?;
+        let phone = Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(Certificate::from_der(&phone_host.root)?)
+            .build()?;
+        let url = format!("https://{}", phone_host.addr);
+        let post = |op: &str| phone.post(format!("{url}/api/{op}")).header("Origin", &url);
+        let joined: Value = serde_json::from_slice(
+            &post("join")
+                .header("X-Device", "iPhone")
+                .header("X-Value", pin)
+                .send()?
+                .error_for_status()?
+                .bytes()?,
+        )?;
+        let token = value(&joined["token"]);
+        let state = || -> anyhow::Result<Value> {
+            Ok(serde_json::from_slice(
+                &post("state")
+                    .header("X-Session", token)
+                    .send()?
+                    .error_for_status()?
+                    .bytes()?,
+            )?)
+        };
+        allow(&home);
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, home.clone(), origin);
+        until(&mut app, &ctx, |a| a.views[0].state["connected"] == true);
+        assert_eq!(app.views[0].state["devices"][0]["name"], "iPhone 01");
+        app.views[0].message = "本机草稿".into();
+        let (a, _, first, first_pin) = start()?;
+        let (b, _, second, second_pin) = start()?;
+        app.join(first.clone(), first_pin.clone());
+        until(&mut app, &ctx, |a| a.views[1].state["waiting"] == true);
+        app.views[1].send(Command::Leave);
+        until(&mut app, &ctx, |app| {
+            app.views.len() == 1 && a.room.lock().unwrap().pending.is_empty()
+        });
+        app.join(first, first_pin);
+        app.join(second, second_pin);
+        until(&mut app, &ctx, |app| {
+            app.views[1..].iter().all(|v| v.state["waiting"] == true)
+        });
+        allow(&a);
+        allow(&b);
+        until(&mut app, &ctx, |app| {
+            app.views.iter().all(|v| v.state["connected"] == true)
+        });
+        // Render both the phone host and guest at the minimum supported size.
+        for i in [0, 1, 2] {
+            app.selected = i;
+            let rendered = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 620.))),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            let visible = |text: &str| {
+                rendered.shapes.iter().any(
+                    |shape| matches!(&shape.shape,Shape::Text(t) if t.galley.text().contains(text)),
+                )
+            };
+            assert!(visible("附近的电脑"));
+            assert!(visible("本机 · 1 台"));
+        }
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), b"desktop-only")?;
+        let generation = app.views[1].generation.clone();
+        app.views[1].send(Command::Upload(
+            Source::Path(file.path().to_owned()),
+            generation,
+        ));
+        app.views[2].send(Command::Text("另一台电脑".into()));
+        post("text")
+            .header("X-Session", token)
+            .header("X-Generation", &app.views[0].generation)
+            .body("来自手机")
+            .send()?
+            .error_for_status()?;
+        until(&mut app, &ctx, |app| {
+            app.views
+                .iter()
+                .all(|v| items(&v.state["items"]).len() == 1 && !v.busy)
+        });
+        assert_eq!(app.views[0].message, "本机草稿");
+        assert_eq!(app.views[0].state["items"][0]["text"], "来自手机");
+        assert_eq!(app.views[1].state["items"][0]["size"], 12);
+        assert_eq!(app.views[2].state["items"][0]["text"], "另一台电脑");
+        app.views[1].send(Command::Leave);
+        until(&mut app, &ctx, |app| app.views.len() == 2);
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.views[1].state["items"][0]["text"], "另一台电脑");
+        rt.block_on(b.configure("off", ""))?;
+        until(&mut app, &ctx, |app| app.views.len() == 1);
+        let after = state()?;
+        assert_eq!(items(&after["items"]).len(), 1);
+        assert_eq!(after["items"][0]["text"], "来自手机");
+        assert_eq!(app.selected, 0);
+        for server in [a, b, home] {
+            server.shutdown();
+        }
+        Ok(())
+    }
     #[test]
     fn paste_shortcut_handles_screenshots_and_deduplicates_text() {
         let mut seen = false;

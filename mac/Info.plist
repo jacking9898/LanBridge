@@ -12,6 +12,6 @@
     <key>CFBundleShortVersionString</key><string>__VERSION__</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSLocalNetworkUsageDescription</key><string>近传在本地网络发现已开启配对的电脑，并接收您授权的设备连接。</string>
+    <key>NSLocalNetworkUsageDescription</key><string>近传在本地网络广播在线状态、发现附近的电脑，并接收您授权的设备连接。</string>
 </dict>
 </plist>

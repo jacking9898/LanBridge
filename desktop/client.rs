@@ -3,7 +3,6 @@ use crate::{
     attachments::{self, Source},
     lan::Peer,
     room::{self, LIMIT},
-    server::Server,
 };
 use anyhow::{Context, Result, bail, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -23,7 +22,6 @@ use std::{
 
 pub enum Command {
     Act(&'static str, String),
-    Join(Peer, String),
     Leave,
     Rename(String, String),
     Text(String),
@@ -32,7 +30,8 @@ pub enum Command {
     Save(String, PathBuf, u64),
 }
 pub enum Update {
-    State(Value, Option<String>),
+    State(Value),
+    Closed(String),
     Done(Result<()>, bool),
     Image(eframe::egui::ColorImage),
     Notice(String),
@@ -184,84 +183,78 @@ impl Api {
     }
 }
 
-pub fn worker(server: Server, origin: String) -> (Sender<Command>, Receiver<Update>) {
+// Every tab has its own API, queue and poller. No command can fall back to
+// the host or to another guest when a network connection disappears.
+pub enum Target {
+    Local { origin: String, token: String },
+    Remote(Peer, String),
+}
+pub type Commands = Sender<(Command, String)>;
+pub fn worker(target: Target) -> (Commands, Receiver<Update>) {
     let (tx, rx) = mpsc::channel();
     let (output, updates) = mpsc::channel();
     thread::spawn(move || {
-        let Ok(client) = Api::client().build() else {
-            let _ = output.send(Update::Notice("网络组件初始化失败".into()));
-            return;
+        let remote = matches!(target, Target::Remote(..));
+        let api = match target {
+            Target::Local { origin, token } => Api::client()
+                .build()
+                .map(|client| Api {
+                    client,
+                    origin,
+                    token,
+                })
+                .map_err(Into::into),
+            Target::Remote(peer, pin) => Api::connect(peer, &pin),
         };
-        let host = Api {
-            client,
-            origin,
-            token: server.admin.clone(),
+        let api = match api {
+            Ok(api) => api,
+            Err(error) => {
+                let _ = output.send(Update::Closed(format!("连接失败：{error}")));
+                return;
+            }
         };
-        let mut guest: Option<Api> = None;
-        let mut generation = String::new();
         let mut failures = 0;
         loop {
-            let api = guest.as_ref().unwrap_or(&host);
             match api.state() {
                 Ok(state) => {
                     failures = 0;
-                    generation = state["generation"].as_str().unwrap_or("").to_owned();
-                    if output
-                        .send(Update::State(
-                            state,
-                            guest.as_ref().map(|g| g.origin.clone()),
-                        ))
-                        .is_err()
-                    {
+                    if output.send(Update::State(state)).is_err() {
                         break;
                     }
                 }
                 Err(e) => {
                     failures += 1;
                     if failures >= 3 || e.to_string().contains("连接无效") {
-                        if guest.take().is_some() {
-                            let _ = output.send(Update::Notice("本次连接已结束".into()));
-                            continue;
+                        if remote {
+                            let _ =
+                                output.send(Update::Closed("远程共享已结束或连接已断开".into()));
+                            break;
                         }
                         let _ = output.send(Update::Notice("无法连接本机服务".into()));
                     }
                 }
             }
-            let cmd = match rx.recv_timeout(Duration::from_millis(800)) {
-                Ok(c) => c,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => break,
-            };
+            let (cmd, generation): (Command, String) =
+                match rx.recv_timeout(Duration::from_millis(800)) {
+                    Ok(c) => c,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                };
             let text = matches!(cmd, Command::Text(_));
             let result = match cmd {
-                Command::Join(peer, pin) => {
-                    if guest.is_some() || server.room.lock().unwrap().session.is_some() {
-                        Err(anyhow::anyhow!("请先结束本机共享"))
-                    } else {
-                        Api::connect(peer, &pin).map(|c| guest = Some(c))
-                    }
-                }
-                Command::Leave => {
-                    if let Some(g) = guest.take() {
-                        let _ = g.post("leave", "").send();
-                    }
-                    Ok(())
-                }
-                Command::CopyImage(id, size) => guest
-                    .as_ref()
-                    .unwrap_or(&host)
-                    .copy_image(&id, size)
-                    .map(|image| {
-                        let _ = output.send(Update::Image(image));
-                    }),
-                cmd => guest.as_ref().unwrap_or(&host).send(cmd, &generation),
+                Command::Leave if remote => break,
+                Command::CopyImage(id, size) => api.copy_image(&id, size).map(|image| {
+                    let _ = output.send(Update::Image(image));
+                }),
+                cmd => api.send(cmd, &generation),
             };
             if output.send(Update::Done(result, text)).is_err() {
                 break;
             }
         }
-        if let Some(g) = guest {
-            let _ = g.post("leave", "").timeout(Duration::from_secs(1)).send();
+        if remote {
+            let _ = api.post("leave", "").timeout(Duration::from_secs(2)).send();
+            let _ = output.send(Update::Closed("已断开远程共享".into()));
         }
     });
     (tx, updates)
@@ -270,8 +263,10 @@ pub fn worker(server: Server, origin: String) -> (Sender<Command>, Receiver<Upda
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::Server;
     #[test]
     fn desktop_to_desktop() -> Result<()> {
+        let _serial = crate::server::LOOPBACK_TEST.lock().unwrap();
         let rt = tokio::runtime::Runtime::new()?;
         let (server, origin) = rt.block_on(Server::start(true))?;
         let host = Api {
@@ -299,7 +294,6 @@ mod tests {
                 .parse()?,
             root,
             platform: "Mac",
-            seen: std::time::Instant::now(),
         };
         let mut invalid = peer.clone();
         invalid.root[0] ^= 1;

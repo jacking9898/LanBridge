@@ -301,6 +301,17 @@ impl Room {
         });
         Ok(reply)
     }
+    pub fn cancel_request(&mut self, token: &str, ip: Ipv4Addr) -> bool {
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|d| d.token == token && d.ip == ip)
+        {
+            self.pending.remove(index).cancel.cancel();
+            return true;
+        }
+        false
+    }
     pub fn waiting(&self, token: &str, ip: Ipv4Addr) -> Option<Value> {
         self.pending
             .iter()

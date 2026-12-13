@@ -53,31 +53,90 @@ pub fn networks(test: bool) -> Vec<Network> {
     }
     result
 }
+// Pairing advertisements retain the v2 format for already deployed clients.
+// Presence never carries a port, certificate, device name or pairing secret.
+const ONLINE: &[u8] = b"LANBRIDGE3\0";
+const ASK: &[u8] = b"LANBRIDGE3-ASK\0";
+const PLATFORM: u8 = if cfg!(windows) { 1 } else { 2 };
+const INTERVAL: Duration = Duration::from_secs(2);
+const EXPIRY: Duration = Duration::from_secs(7);
+
 #[derive(Clone)]
 pub struct Peer {
     pub addr: SocketAddr,
     pub root: Vec<u8>,
     pub platform: &'static str,
-    pub(crate) seen: Instant,
 }
 impl Peer {
     pub fn fingerprint(&self) -> String {
         identity::digest(&self.root)
     }
 }
+#[derive(Clone)]
+pub enum Offer {
+    Idle,
+    Busy,
+    Ready(Peer),
+}
+#[derive(Clone)]
+pub struct Computer {
+    pub ip: Ipv4Addr,
+    pub platform: &'static str,
+    pub offer: Offer,
+    seen: Instant,
+    asked: Option<Instant>,
+    sent: Option<Instant>,
+}
+impl Computer {
+    pub fn requested(&self) -> bool {
+        self.asked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+    }
+    pub fn notified(&self) -> bool {
+        self.sent
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+    }
+}
+
 fn packet(port: u16, root: &[u8]) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&port.to_be_bytes());
-    bytes.push(if cfg!(windows) { 1 } else { 2 });
+    bytes.push(PLATFORM);
     bytes.extend_from_slice(root);
     bytes
 }
-fn decode(bytes: &[u8], sender: SocketAddr, nets: &[Network]) -> Option<Peer> {
-    let SocketAddr::V4(from) = sender else {
-        return None;
-    };
-    if !nets.iter().any(|n| n.accepts(*from.ip())) || nets.iter().any(|n| n.ip == *from.ip()) {
-        return None;
+
+fn presence(busy: bool) -> Vec<u8> {
+    [ONLINE, &[PLATFORM, u8::from(busy)]].concat()
+}
+
+fn advertisement(room: &crate::room::Room, ip: Ipv4Addr) -> Vec<u8> {
+    match &room.session {
+        Some(s) if s.net.ip == ip && s.setup.is_none() && room.pin.is_some() => {
+            packet(s.port, &s.root)
+        }
+        other => presence(other.is_some()),
+    }
+}
+
+fn platform(id: u8) -> Option<&'static str> {
+    match id {
+        1 => Some("Windows"),
+        2 => Some("Mac"),
+        _ => None,
+    }
+}
+fn decode(bytes: &[u8], ip: Ipv4Addr) -> Option<(&'static str, Offer)> {
+    if let Some(body) = bytes.strip_prefix(ONLINE) {
+        let [kind, state] = body else { return None };
+        return Some((
+            platform(*kind)?,
+            match state {
+                0 => Offer::Idle,
+                1 => Offer::Busy,
+                _ => return None,
+            },
+        ));
     }
     let body = bytes.strip_prefix(MAGIC)?;
     if !(260..=1536).contains(&body.len()) {
@@ -87,84 +146,239 @@ fn decode(bytes: &[u8], sender: SocketAddr, nets: &[Network]) -> Option<Peer> {
     if port == 0 {
         return None;
     }
-    let platform = match body[2] {
-        1 => "Windows",
-        2 => "Mac",
-        _ => return None,
-    };
-    Some(Peer {
-        addr: SocketAddr::from((*from.ip(), port)),
-        root: body[3..].to_owned(),
+    let platform = platform(body[2])?;
+    Some((
         platform,
-        seen: Instant::now(),
-    })
+        Offer::Ready(Peer {
+            addr: (ip, port).into(),
+            root: body[3..].to_vec(),
+            platform,
+        }),
+    ))
 }
-pub fn announce(net: &Network, port: u16, root: &[u8]) -> std::io::Result<()> {
-    if net.ip.is_loopback() {
-        return Ok(());
-    }
-    let udp = UdpSocket::bind((net.ip, 0))?;
-    udp.set_broadcast(true)?;
-    udp.send_to(&packet(port, root), (net.ip | !net.mask, PORT))?;
-    Ok(())
+
+fn local_peer(ip: Ipv4Addr, nets: &[Network]) -> bool {
+    ip.is_private()
+        && !nets.iter().any(|net| net.ip == ip)
+        && nets
+            .iter()
+            .any(|net| net.accepts(ip) && ip != (net.ip | !net.mask) && ip != (net.ip & net.mask))
 }
+
 #[derive(Default)]
 pub struct Nearby {
-    pub peers: Vec<Peer>,
+    pub peers: Vec<Computer>,
     pub failed: bool,
 }
-pub fn discover() -> Arc<Mutex<Nearby>> {
-    let state = Arc::new(Mutex::new(Nearby::default()));
-    let output = Arc::downgrade(&state);
-    std::thread::spawn(move || {
-        let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)) else {
-            if let Some(view) = output.upgrade() {
-                view.lock().unwrap().failed = true
+impl Nearby {
+    fn receive(&mut self, bytes: &[u8], ip: Ipv4Addr, nets: &[Network], idle: bool) {
+        if !local_peer(ip, nets) {
+            return;
+        }
+        if bytes == ASK {
+            // A reminder is never an authorization. Only flag an already visible peer.
+            if idle
+                && let Some(peer) = self.peers.iter_mut().find(|p| p.ip == ip)
+                && peer
+                    .asked
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+            {
+                peer.asked = Some(Instant::now());
             }
             return;
+        }
+        let Some((platform, offer)) = decode(bytes, ip) else {
+            return;
         };
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
-        let mut buffer = [0; 1600];
-        let mut nets = networks(false);
-        let mut refresh = Instant::now();
-        while let Some(view) = output.upgrade() {
-            let packet = sock.recv_from(&mut buffer).ok();
-            if refresh.elapsed().as_secs() > 5 {
-                nets = networks(false);
-                refresh = Instant::now()
+        if let Some(peer) = self.peers.iter_mut().find(|p| p.ip == ip) {
+            if !matches!(offer, Offer::Idle) {
+                peer.sent = None;
             }
-            let mut found = view.lock().unwrap();
-            found.peers.retain(|p| p.seen.elapsed().as_secs() < 6);
-            if let Some((count, from)) = packet
-                && let Some(peer) = decode(&buffer[..count], from, &nets)
-            {
-                found.peers.retain(|p| p.addr != peer.addr);
-                if found.peers.len() < 32 {
-                    found.peers.push(peer);
-                    found.peers.sort_by_key(|p| p.addr)
+            peer.seen = Instant::now();
+            peer.platform = platform;
+            peer.offer = offer;
+        } else if self.peers.len() < 32 {
+            self.peers.push(Computer {
+                ip,
+                platform,
+                offer,
+                seen: Instant::now(),
+                asked: None,
+                sent: None,
+            });
+            self.peers.sort_by_key(|p| p.ip);
+        }
+    }
+    fn expire(&mut self, nets: &[Network], idle: bool) {
+        self.peers
+            .retain(|p| p.seen.elapsed() < EXPIRY && local_peer(p.ip, nets));
+        if !idle {
+            for peer in &mut self.peers {
+                peer.asked = None;
+            }
+        }
+    }
+
+    pub fn notify(&mut self, ip: Ipv4Addr) -> std::io::Result<()> {
+        let peer = self
+            .peers
+            .iter_mut()
+            .find(|p| p.ip == ip && matches!(p.offer, Offer::Idle) && !p.notified())
+            .ok_or(std::io::ErrorKind::NotConnected)?;
+        let local = networks(false)
+            .into_iter()
+            .find(|n| n.accepts(ip))
+            .ok_or(std::io::ErrorKind::AddrNotAvailable)?;
+        let udp = UdpSocket::bind((local.ip, 0))?;
+        udp.send_to(ASK, (ip, PORT))?;
+        peer.sent = Some(Instant::now());
+        Ok(())
+    }
+}
+
+fn send_advertisement(
+    local: Ipv4Addr,
+    destination: SocketAddr,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let udp = UdpSocket::bind((local, 0))?;
+    udp.set_broadcast(true)?;
+    udp.send_to(bytes, destination)?;
+    Ok(())
+}
+
+pub fn discover(
+    room: Arc<Mutex<crate::room::Room>>,
+    exit: tokio_util::sync::CancellationToken,
+) -> Arc<Mutex<Nearby>> {
+    let state = Arc::new(Mutex::new(Nearby::default()));
+    let view = state.clone();
+    std::thread::spawn(move || {
+        let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)) else {
+            view.lock().unwrap().failed = true;
+            return;
+        };
+        if sock
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .is_err()
+        {
+            view.lock().unwrap().failed = true;
+            return;
+        }
+        let mut nets = vec![];
+        let mut next = Instant::now();
+        let mut buffer = [0; 1600];
+        while !exit.is_cancelled() {
+            if Instant::now() >= next {
+                next = Instant::now() + INTERVAL;
+                nets = networks(false);
+                let mut attempted = false;
+                let mut sent = false;
+                for net in &nets {
+                    if net.mask.to_bits().count_ones() >= 31 {
+                        continue;
+                    }
+                    let bytes = advertisement(&room.lock().unwrap(), net.ip);
+                    attempted = true;
+                    sent |= send_advertisement(net.ip, (net.ip | !net.mask, PORT).into(), &bytes)
+                        .is_ok();
                 }
+                view.lock().unwrap().failed = attempted && !sent;
+            }
+            let received = sock.recv_from(&mut buffer);
+            let idle = room.lock().unwrap().session.is_none();
+            let mut nearby = view.lock().unwrap();
+            nearby.expire(&nets, idle);
+            if let Ok((size, SocketAddr::V4(from))) = received {
+                nearby.receive(&buffer[..size], *from.ip(), &nets, idle);
             }
         }
     });
     state
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn discover_only_local_hosts() {
-        let n = Network {
-            name: "LAN".into(),
+    fn udp_announcements_expose_only_the_active_offer() -> std::io::Result<()> {
+        let local = Ipv4Addr::LOCALHOST;
+        let receiver = UdpSocket::bind((local, 0))?;
+        receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let receive = |r: &crate::room::Room| -> std::io::Result<Offer> {
+            send_advertisement(local, receiver.local_addr()?, &advertisement(r, local))?;
+            let mut bytes = [0; 1600];
+            let (size, source) = receiver.recv_from(&mut bytes)?;
+            assert_eq!(source.ip(), local);
+            Ok(decode(&bytes[..size], local).unwrap().1)
+        };
+        let mut r = crate::room::Room::new(true);
+        assert!(matches!(receive(&r)?, Offer::Idle));
+        r.session = Some(crate::room::Session {
+            net: networks(true).remove(0),
+            address: String::new(),
+            port: 4567,
+            root: vec![3; 512],
+            fingerprint: String::new(),
+            setup: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        });
+        r.open();
+        assert!(
+            matches!(receive(&r)?,Offer::Ready(p) if p.addr.port()==4567 && p.root==vec![3;512])
+        );
+        assert_eq!(
+            advertisement(&r, Ipv4Addr::new(10, 1, 2, 3)),
+            presence(true)
+        );
+        r.pin = None;
+        assert!(matches!(receive(&r)?, Offer::Busy));
+        r.session = None;
+        assert!(matches!(receive(&r)?, Offer::Idle));
+        Ok(())
+    }
+    #[test]
+    fn discovery_tracks_idle_pairing_pause_and_expiry() {
+        let nets = [Network {
+            name: "test".into(),
             ip: Ipv4Addr::new(192, 168, 2, 3),
             mask: Ipv4Addr::new(255, 255, 255, 0),
-        };
-        let bytes = packet(12345, &[1; 1024]);
-        let read = |addr: &str| decode(&bytes, addr.parse().unwrap(), std::slice::from_ref(&n));
-        assert!(read("192.168.1.2:4300").is_none());
-        assert!(read("192.168.2.3:4300").is_none());
-        assert_eq!(
-            read("192.168.2.2:4300").unwrap().addr.to_string(),
-            "192.168.2.2:12345"
-        );
+        }];
+        let other = Ipv4Addr::new(192, 168, 2, 4);
+        let mut list = Nearby::default();
+        let online = advertisement(&crate::room::Room::new(true), nets[0].ip);
+        assert_eq!(online.len(), ONLINE.len() + 2);
+        for ip in [
+            nets[0].ip,
+            Ipv4Addr::new(192, 168, 1, 2),
+            Ipv4Addr::new(192, 168, 2, 255),
+        ] {
+            list.receive(&online, ip, &nets, true);
+        }
+        for bad in [
+            ASK,
+            ONLINE,
+            MAGIC,
+            &packet(0, &[1; 500]),
+            &packet(42, &[2; 8]),
+        ] {
+            list.receive(bad, other, &nets, true);
+        }
+        assert!(list.peers.is_empty());
+        list.receive(&online, other, &nets, true);
+        list.receive(ASK, other, &nets, true);
+        assert!(list.peers[0].requested());
+        assert!(matches!(list.peers[0].offer, Offer::Idle));
+        list.expire(&nets, false);
+        list.receive(ASK, other, &nets, false);
+        assert!(!list.peers[0].requested());
+        list.receive(&packet(12345, &[1; 1024]), other, &nets, false);
+        assert_eq!(list.peers.len(), 1);
+        assert!(matches!(&list.peers[0].offer,Offer::Ready(p) if p.addr.port()==12345));
+        list.receive(&presence(true), other, &nets, true);
+        assert!(matches!(list.peers[0].offer, Offer::Busy));
+        list.peers[0].seen -= EXPIRY;
+        list.expire(&nets, true);
+        assert!(list.peers.is_empty());
     }
 }

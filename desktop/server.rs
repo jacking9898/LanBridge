@@ -19,9 +19,14 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+// The loopback compatibility harness shares one on-disk test identity.
+#[cfg(test)]
+pub static LOOPBACK_TEST: Mutex<()> = Mutex::new(());
+
 #[derive(Clone)]
 pub struct Server {
     pub room: Arc<Mutex<Room>>,
+    pub nearby: Arc<Mutex<lan::Nearby>>,
     pub admin: String,
     pub test: bool,
     pub exit: CancellationToken,
@@ -38,15 +43,23 @@ pub struct Endpoint {
 }
 impl Server {
     pub async fn start(test: bool) -> Result<(Self, String)> {
+        let room = Arc::new(Mutex::new(Room::new(test)));
+        let exit = CancellationToken::new();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let nearby = if test {
+            Default::default()
+        } else {
+            lan::discover(room.clone(), exit.clone())
+        };
         let server = Self {
-            room: Arc::new(Mutex::new(Room::new(test))),
+            room,
+            nearby,
             admin: secret(),
             test,
-            exit: CancellationToken::new(),
+            exit,
             config: Default::default(),
             unlock: Default::default(),
         };
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = format!("http://{}", listener.local_addr()?);
         let endpoint = Endpoint {
             server: server.clone(),
@@ -58,19 +71,9 @@ impl Server {
         spawn_listener(listener, endpoint, None, None);
         let s = server.clone();
         tokio::spawn(async move {
-            let mut last = Instant::now() - Duration::from_secs(2);
             loop {
                 tokio::select! {_=s.exit.cancelled()=>break,_=sleep(Duration::from_millis(400))=>{}}
-                let mut r = s.room.lock().unwrap();
-                r.tick();
-                if !test
-                    && r.pin.is_some()
-                    && last.elapsed().as_secs() >= 2
-                    && let Some(session) = &r.session
-                {
-                    let _ = lan::announce(&session.net, session.port, &session.root);
-                    last = Instant::now()
-                }
+                s.room.lock().unwrap().tick();
             }
         });
         Ok((server, address))
