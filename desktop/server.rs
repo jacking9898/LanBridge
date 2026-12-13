@@ -27,6 +27,7 @@ pub static LOOPBACK_TEST: Mutex<()> = Mutex::new(());
 pub struct Server {
     pub room: Arc<Mutex<Room>>,
     pub known: crate::known::Shared,
+    pub runtime: tokio::runtime::Handle,
     pub host_name: Option<String>,
     pub nearby: Arc<Mutex<lan::Nearby>>,
     pub admin: String,
@@ -48,15 +49,11 @@ impl Server {
         let room = Arc::new(Mutex::new(Room::new(test)));
         let exit = CancellationToken::new();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let nearby = if test {
-            Default::default()
-        } else {
-            lan::discover(room.clone(), exit.clone())
-        };
+        let nearby = Arc::new(Mutex::new(lan::Nearby::default()));
         let known = if test {
             Default::default()
         } else {
-            crate::known::start(room.clone(), exit.clone())
+            crate::known::start(room.clone(), exit.clone(), nearby.clone())
         };
         let host_name = if test {
             Some("LanBridge Test".into())
@@ -65,6 +62,7 @@ impl Server {
         };
         let server = Self {
             known,
+            runtime: tokio::runtime::Handle::current(),
             host_name,
             room,
             nearby,

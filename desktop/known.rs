@@ -34,10 +34,13 @@ pub type Shared = Arc<Mutex<Book>>;
 pub struct Entry {
     pub computer: Option<Computer>,
     pub checked: bool,
+    pub checking: bool,
 }
 #[derive(Default)]
 pub struct Book {
     file: Option<PathBuf>,
+    paused: bool,
+    cycle: CancellationToken,
     pub entries: BTreeMap<Ipv4Addr, Entry>,
     pub unavailable: bool,
     pub error: bool,
@@ -70,6 +73,11 @@ impl Book {
             file: Some(file.clone()),
             ..Default::default()
         };
+        let settings = file.with_file_name("automatic-discovery.json");
+        if settings.try_exists()? {
+            ensure!(fs::metadata(&settings)?.len() <= 16, "自动发现设置无效");
+            book.paused = !serde_json::from_slice::<bool>(&fs::read(settings)?)?;
+        }
         if file.try_exists()? {
             ensure!(fs::metadata(&file)?.len() <= 4096, "地址列表过大");
             let ips: Vec<Ipv4Addr> = serde_json::from_slice(&fs::read(file)?)?;
@@ -83,12 +91,36 @@ impl Book {
         }
         Ok(book)
     }
+    pub fn enabled(&self) -> bool {
+        !self.paused
+    }
+    pub fn set_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self.enabled() == enabled {
+            return Ok(());
+        }
+        if let Some(file) = &self.file {
+            Self::write(&file.with_file_name("automatic-discovery.json"), &enabled)?;
+        } else if self.error {
+            anyhow::bail!("无法保存自动发现设置");
+        }
+        self.paused = !enabled;
+        self.cycle.cancel();
+        self.cycle = CancellationToken::new();
+        self.unavailable = false;
+        for entry in self.entries.values_mut() {
+            *entry = Entry::default();
+        }
+        Ok(())
+    }
     fn persist(&self) -> Result<()> {
         let file = self.file.as_ref().context("无法读取已记住的电脑")?;
+        Self::write(file, &self.entries.keys().collect::<Vec<_>>())
+    }
+    fn write(file: &std::path::Path, data: &impl serde::Serialize) -> Result<()> {
         let dir = file.parent().context("没有设置目录")?;
         fs::create_dir_all(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut temp, &self.entries.keys().collect::<Vec<_>>())?;
+        serde_json::to_writer(&mut temp, data)?;
         temp.flush()?;
         temp.as_file().sync_all()?;
         temp.persist(file)?;
@@ -166,9 +198,14 @@ async fn serve(
         };
         let room = room.clone();
         let ip = network.ip;
+        let stop = cancel.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = timeout(WAIT, reply(stream, ip, room)).await;
+            tokio::select! {
+                biased;
+                _=stop.cancelled()=>(),
+                _=timeout(WAIT,reply(stream,ip,room))=>(),
+            }
         });
     }
 }
@@ -176,12 +213,23 @@ async fn serve(
 // An incoming client may be behind NAT. Never store a self-reported address,
 // or automatically remember a gateway that does not itself run LanBridge.
 pub fn remember_incoming(book: Shared, ip: Ipv4Addr) {
-    if !valid(ip) || book.lock().unwrap().entries.contains_key(&ip) {
-        return;
-    }
+    let stop = {
+        let b = book.lock().unwrap();
+        if b.paused || !valid(ip) || b.entries.contains_key(&ip) {
+            return;
+        }
+        b.cycle.clone()
+    };
     tokio::spawn(async move {
-        if lookup(SocketAddrV4::new(ip, PORT)).await.is_ok() {
+        if matches!(
+            stop.run_until_cancelled(lookup(SocketAddrV4::new(ip, PORT)))
+                .await,
+            Some(Ok(_))
+        ) {
             let mut book = book.lock().unwrap();
+            if stop.is_cancelled() {
+                return;
+            }
             if book.remember(ip).is_err() {
                 book.error = true;
             }
@@ -189,73 +237,168 @@ pub fn remember_incoming(book: Shared, ip: Ipv4Addr) {
     });
 }
 
-pub fn start(room: Arc<Mutex<Room>>, exit: CancellationToken) -> Shared {
+// An explicit lookup while paused never starts the periodic worker.
+pub fn query_once(book: Shared, ip: Ipv4Addr, runtime: &tokio::runtime::Handle) {
+    let stop = {
+        let mut b = book.lock().unwrap();
+        if !b.paused {
+            return;
+        }
+        let Some(entry) = b.entries.get_mut(&ip) else {
+            return;
+        };
+        if entry.checking {
+            return;
+        }
+        *entry = Entry {
+            checking: true,
+            ..Default::default()
+        };
+        b.cycle.clone()
+    };
+    runtime.spawn(async move {
+        let local = lan::networks(false).iter().any(|n| n.ip == ip);
+        let computer = if local {
+            None
+        } else {
+            stop.run_until_cancelled(lookup(SocketAddrV4::new(ip, PORT)))
+                .await
+                .and_then(Result::ok)
+        };
+        let mut b = book.lock().unwrap();
+        if !stop.is_cancelled()
+            && let Some(entry) = b.entries.get_mut(&ip)
+            && entry.checking
+        {
+            *entry = Entry {
+                computer,
+                checked: true,
+                checking: false,
+            };
+        }
+    });
+}
+pub fn start(
+    room: Arc<Mutex<Room>>,
+    exit: CancellationToken,
+    nearby: Arc<Mutex<lan::Nearby>>,
+) -> Shared {
     let loaded = vault::directory()
         .and_then(|dir| Book::load(dir.parent().context("设置目录异常")?.join("computers.json")));
     let book = Arc::new(Mutex::new(loaded.unwrap_or_else(|_| Book {
         error: true,
+        paused: true,
         ..Default::default()
     })));
     let state = book.clone();
     tokio::spawn(async move {
-        let mut listeners: BTreeMap<Ipv4Addr, (Ipv4Addr, CancellationToken)> = BTreeMap::new();
         loop {
-            if exit.is_cancelled() {
-                break;
-            }
-            let nets = lan::networks(false);
-            listeners.retain(|ip, (mask, cancel)| {
-                let keep = nets.iter().any(|net| net.ip == *ip && net.mask == *mask);
-                if !keep {
-                    cancel.cancel();
-                }
-                keep
-            });
-            let mut unavailable = false;
-            for net in &nets {
-                if listeners.contains_key(&net.ip) || net.mask.to_bits().count_ones() >= 31 {
-                    continue;
-                }
-                match TcpListener::bind((net.ip, PORT)).await {
-                    Ok(listener) => {
-                        let cancel = exit.child_token();
-                        listeners.insert(net.ip, (net.mask, cancel.clone()));
-                        tokio::spawn(serve(listener, net.clone(), room.clone(), cancel));
-                    }
-                    Err(_) => unavailable = true,
-                }
-            }
-            let targets = {
-                let mut b = state.lock().unwrap();
-                b.unavailable = unavailable;
-                b.entries.keys().copied().collect::<Vec<_>>()
+            let (enabled, cycle) = {
+                let b = state.lock().unwrap();
+                (b.enabled(), b.cycle.clone())
             };
-            for ip in targets {
-                let state = state.clone();
-                let local = nets.iter().any(|n| n.ip == ip);
-                let stop = exit.clone();
-                tokio::spawn(async move {
-                    let computer = if local {
-                        None
-                    } else {
-                        tokio::select! {_=stop.cancelled()=>return, result=lookup(SocketAddrV4::new(ip,PORT))=>result.ok()}
-                    };
-                    if let Some(entry) = state.lock().unwrap().entries.get_mut(&ip) {
-                        entry.computer = computer;
-                        entry.checked = true;
-                    }
-                });
+            if !enabled {
+                tokio::select! {_=exit.cancelled()=>break,_=cycle.cancelled()=>continue}
             }
-            tokio::select! {_=exit.cancelled()=>break,_=sleep(PERIOD)=>{}}
+            let stop = cycle.child_token();
+            tokio::select! {
+                biased;
+                _=exit.cancelled()=>{stop.cancel();break;},
+                _=async{
+                    tokio::join!(lan::discover(room.clone(),stop.clone(),nearby.clone()),directed(state.clone(),room.clone(),stop.clone()));
+                }=>{}
+            }
+            *nearby.lock().unwrap() = lan::Nearby::default();
         }
     });
     book
+}
+async fn directed(state: Shared, room: Arc<Mutex<Room>>, exit: CancellationToken) {
+    let mut listeners: BTreeMap<Ipv4Addr, (Ipv4Addr, CancellationToken)> = BTreeMap::new();
+    loop {
+        if exit.is_cancelled() {
+            break;
+        }
+        let nets = lan::networks(false);
+        listeners.retain(|ip, (mask, cancel)| {
+            let keep = nets.iter().any(|net| net.ip == *ip && net.mask == *mask);
+            if !keep {
+                cancel.cancel();
+            }
+            keep
+        });
+        let mut unavailable = false;
+        for net in &nets {
+            if listeners.contains_key(&net.ip) || net.mask.to_bits().count_ones() >= 31 {
+                continue;
+            }
+            match TcpListener::bind((net.ip, PORT)).await {
+                Ok(listener) => {
+                    let cancel = exit.child_token();
+                    listeners.insert(net.ip, (net.mask, cancel.clone()));
+                    tokio::spawn(serve(listener, net.clone(), room.clone(), cancel));
+                }
+                Err(_) => unavailable = true,
+            }
+        }
+        let targets = {
+            let mut b = state.lock().unwrap();
+            if exit.is_cancelled() {
+                return;
+            }
+            b.unavailable = unavailable;
+            b.entries.keys().copied().collect::<Vec<_>>()
+        };
+        for ip in targets {
+            let state = state.clone();
+            let local = nets.iter().any(|n| n.ip == ip);
+            let stop = exit.clone();
+            tokio::spawn(async move {
+                let computer = if local {
+                    None
+                } else {
+                    tokio::select! {biased; _=stop.cancelled()=>return, result=lookup(SocketAddrV4::new(ip,PORT))=>result.ok()}
+                };
+                let mut b = state.lock().unwrap();
+                if !stop.is_cancelled()
+                    && let Some(entry) = b.entries.get_mut(&ip)
+                {
+                    entry.computer = computer;
+                    entry.checked = true;
+                }
+            });
+        }
+        tokio::select! {_=exit.cancelled()=>break,_=sleep(PERIOD)=>{}}
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lan::Offer;
+
+    #[test]
+    fn toggle_cancels_discovery_but_keeps_saved_addresses() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("computers.json");
+        let mut book = Book::load(file.clone())?;
+        assert!(book.enabled());
+        let ip = Ipv4Addr::new(10, 2, 3, 4);
+        book.remember(ip)?;
+        let previous = book.cycle.child_token();
+        book.entries.get_mut(&ip).unwrap().checked = true;
+        book.set_enabled(false)?;
+        assert!(previous.is_cancelled());
+        assert!(!book.entries[&ip].checked);
+        let mut restored = Book::load(file.clone())?;
+        assert!(!restored.enabled());
+        assert!(restored.entries.contains_key(&ip));
+        let paused = restored.cycle.clone();
+        restored.set_enabled(true)?;
+        assert!(paused.is_cancelled());
+        assert!(Book::load(file)?.enabled());
+        Ok(())
+    }
 
     #[test]
     fn remember_ip_only_and_forget() -> Result<()> {

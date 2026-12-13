@@ -251,54 +251,60 @@ fn send_advertisement(
     Ok(())
 }
 
-pub fn discover(
+pub async fn discover(
     room: Arc<Mutex<crate::room::Room>>,
     exit: tokio_util::sync::CancellationToken,
-) -> Arc<Mutex<Nearby>> {
-    let state = Arc::new(Mutex::new(Nearby::default()));
-    let view = state.clone();
-    std::thread::spawn(move || {
-        let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)) else {
-            view.lock().unwrap().failed = true;
-            return;
+    view: Arc<Mutex<Nearby>>,
+) {
+    if exit.is_cancelled() {
+        return;
+    }
+    let Ok(sock) = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)).await else {
+        view.lock().unwrap().failed = true;
+        return;
+    };
+    let mut nets = vec![];
+    let mut tick = tokio::time::interval(INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut buffer = [0; 1600];
+    loop {
+        let received = tokio::select! {
+            biased;
+            _=exit.cancelled()=>return,
+            _=tick.tick()=>None,
+            result=sock.recv_from(&mut buffer)=>Some(result),
         };
-        if sock
-            .set_read_timeout(Some(Duration::from_millis(400)))
-            .is_err()
-        {
-            view.lock().unwrap().failed = true;
+        if exit.is_cancelled() {
             return;
         }
-        let mut nets = vec![];
-        let mut next = Instant::now();
-        let mut buffer = [0; 1600];
-        while !exit.is_cancelled() {
-            if Instant::now() >= next {
-                next = Instant::now() + INTERVAL;
-                nets = networks(false);
-                let mut attempted = false;
-                let mut sent = false;
-                for net in &nets {
-                    if net.mask.to_bits().count_ones() >= 31 {
-                        continue;
-                    }
-                    let bytes = advertisement(&room.lock().unwrap(), net.ip);
-                    attempted = true;
-                    sent |= send_advertisement(net.ip, (net.ip | !net.mask, PORT).into(), &bytes)
-                        .is_ok();
+        if received.is_none() {
+            nets = networks(false);
+            let mut attempted = false;
+            let mut sent = false;
+            for net in &nets {
+                if net.mask.to_bits().count_ones() >= 31 {
+                    continue;
                 }
-                view.lock().unwrap().failed = attempted && !sent;
+                let bytes = advertisement(&room.lock().unwrap(), net.ip);
+                if exit.is_cancelled() {
+                    return;
+                }
+                attempted = true;
+                sent |=
+                    send_advertisement(net.ip, (net.ip | !net.mask, PORT).into(), &bytes).is_ok();
             }
-            let received = sock.recv_from(&mut buffer);
-            let idle = room.lock().unwrap().session.is_none();
-            let mut nearby = view.lock().unwrap();
-            nearby.expire(&nets, idle);
-            if let Ok((size, SocketAddr::V4(from))) = received {
-                nearby.receive(&buffer[..size], *from.ip(), &nets, idle);
-            }
+            view.lock().unwrap().failed = attempted && !sent;
         }
-    });
-    state
+        let idle = room.lock().unwrap().session.is_none();
+        let mut nearby = view.lock().unwrap();
+        if exit.is_cancelled() {
+            return;
+        }
+        nearby.expire(&nets, idle);
+        if let Some(Ok((size, SocketAddr::V4(from)))) = received {
+            nearby.receive(&buffer[..size], *from.ip(), &nets, idle);
+        }
+    }
 }
 
 #[cfg(test)]

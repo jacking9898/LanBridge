@@ -259,12 +259,52 @@ impl Workspace {
         }
     }
     fn nearby(&mut self, ui: &mut Ui, s: &Value, tabs: &[Option<std::net::SocketAddr>]) {
-        ui.add_space(7.);
         ui.separator();
-        ui.add_space(4.);
-        let (mut peers, failed) = {
+        let mut enabled = self.server.known.lock().unwrap().enabled();
+        ui.horizontal(|ui| {
+            if ui.available_width() >= 250. {
+                icon(ui, Icon::Screen, ICE);
+            }
+            title(ui, "附近的电脑");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .checkbox(&mut enabled, RichText::new("自动发现").size(14.))
+                    .on_hover_text(
+                        "广播本机、发现附近电脑并定期查询已记住的 IP。关闭不影响现有连接。",
+                    )
+                    .changed()
+                {
+                    let changed = self.server.known.lock().unwrap().set_enabled(enabled);
+                    if changed.is_err() {
+                        enabled = !enabled;
+                        self.tell("自动发现设置保存失败，状态未改变");
+                    } else if !enabled {
+                        *self.server.nearby.lock().unwrap() = lan::Nearby::default();
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            hint(
+                ui,
+                if enabled {
+                    "发现已开启"
+                } else {
+                    "已停止广播"
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.link("按地址连接").clicked() {
+                    self.address_input = Some(String::new());
+                    ui.memory_mut(|m| m.request_focus(Id::new("manual-address")));
+                }
+            });
+        });
+        let (mut peers, failed) = if enabled {
             let n = self.server.nearby.lock().unwrap();
             (n.peers.clone(), n.failed)
+        } else {
+            (vec![], false)
         };
         let (saved, unavailable, error) = {
             let book = self.server.known.lock().unwrap();
@@ -279,23 +319,15 @@ impl Workspace {
             }
         }
         peers.sort_by_key(|p| !saved.contains_key(&p.ip));
-        ui.horizontal(|ui| {
-            icon(ui, Icon::Screen, ICE);
-            title(ui, "附近的电脑");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.link("按地址连接").clicked() {
-                    self.address_input = Some(String::new());
-                    ui.memory_mut(|m| m.request_focus(Id::new("manual-address")));
-                }
-            });
-        });
         if unavailable {
             hint(ui, "部分网卡无法接收地址查询，请检查 TCP 47938。");
         }
         if error {
             hint(ui, "已记住的电脑读取或保存失败。");
         }
-        if failed {
+        if !enabled {
+            hint(ui, "仍可扫码或手动查找，现有连接不受影响。");
+        } else if failed {
             hint(ui, "发现服务异常，请检查网络权限或重复运行的近传。");
         } else if peers.is_empty() && saved.is_empty() {
             if self.remote.is_none() && s["address"].is_null() && s["enrollment"].is_null() {
@@ -307,14 +339,14 @@ impl Workspace {
             if !peers.iter().any(|p| p.ip == *ip) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(mono(ip.to_string()).size(13.));
-                    hint(
-                        ui,
-                        if entry.checked {
-                            "未发现"
-                        } else {
-                            "查找中…"
-                        },
-                    );
+                    if entry.checked {
+                        hint(ui, "未发现");
+                    } else if enabled || entry.checking {
+                        hint(ui, "查找中…");
+                    }
+                    if !enabled && !entry.checking && ui.link("查找").clicked() {
+                        self.query_once(*ip);
+                    }
                     if ui.link("忘记").clicked() {
                         self.forget(*ip);
                     }
@@ -379,6 +411,9 @@ impl Workspace {
                         if saved.contains_key(&device.ip) {
                             ui.horizontal(|ui| {
                                 hint(ui, "已记住");
+                                if !enabled && ui.link("重新查找").clicked() {
+                                    self.query_once(device.ip);
+                                }
                                 if ui.link("忘记").clicked() {
                                     self.forget(device.ip);
                                 }
@@ -583,15 +618,18 @@ impl Workspace {
             }
         }
         ui.separator();
-        if connected {
-            hint(ui, "30 分钟没有收发将清空共享区")
-        }
-        if ui.button(RichText::new("结束共享").color(RED)).clicked() {
-            self.confirm = Some((
-                "断开全部设备并清空共享区？",
-                Command::Act("off", String::new()),
-            ))
-        }
+        ui.horizontal(|ui| {
+            if ui.button(RichText::new("结束共享").color(RED)).clicked() {
+                self.confirm = Some((
+                    "断开全部设备并清空共享区？",
+                    Command::Act("off", String::new()),
+                ))
+            }
+            if connected {
+                ui.add(Label::new(RichText::new("闲置 30 分钟清空").color(MUTED).size(12.)).wrap())
+                    .on_hover_text("30 分钟没有收发将清空共享区");
+            }
+        });
     }
     fn pick(&mut self) {
         self.draft.picker = Some(Picker::new(self.draft.folder.clone()))
@@ -986,6 +1024,9 @@ impl Workspace {
             });
         }
     }
+    fn query_once(&self, ip: std::net::Ipv4Addr) {
+        crate::known::query_once(self.server.known.clone(), ip, &self.server.runtime);
+    }
     fn forget(&mut self, ip: std::net::Ipv4Addr) {
         let result = self.server.known.lock().unwrap().forget(ip);
         if result.is_err() {
@@ -995,6 +1036,7 @@ impl Workspace {
     fn dialogs(&mut self, ctx: &Context) {
         if let Some(input) = &mut self.address_input {
             let mut close = false;
+            let enabled = self.server.known.lock().unwrap().enabled();
             let mut save = None;
             let mut open = None;
             let modal = Modal::new(Id::new("direct")).frame(panel()).show(ctx, |ui| {
@@ -1007,7 +1049,12 @@ impl Workspace {
                     .desired_width(f32::INFINITY))
                     .labelled_by(label.id);
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                hint(ui, "两台电脑都更新到 alpha.7 后，只需记住 IP。近传会自动查找当前端口。旧版可输入完整地址在浏览器打开。");
+                let help=if enabled {
+                    "输入 IP 可查找开启了自动发现的新版电脑。也可输入完整 HTTPS 地址在浏览器打开。"
+                }else{
+                    "自动发现已关闭。输入 IP 只会查询一次，对方需开启自动发现。也可输入完整 HTTPS 地址在浏览器打开。"
+                };
+                hint(ui,help);
                 let parsed = crate::known::parse(input);
                 if !input.is_empty() && let Err(e) = &parsed {
                     ui.colored_label(RED, e.to_string());
@@ -1037,6 +1084,9 @@ impl Workspace {
                     self.tell("请输入另一台电脑的地址");
                 } else {
                     let result = self.server.known.lock().unwrap().remember(ip);
+                    if result.is_ok() && !enabled {
+                        self.query_once(ip);
+                    }
                     self.tell(if result.is_ok() {
                         "已记住，正在查找电脑"
                     } else {
@@ -1645,6 +1695,7 @@ mod tests {
                 )
             };
             assert!(visible("附近的电脑"));
+            assert!(visible("自动发现"));
             assert!(visible("本机 · 1 台"));
             if i == 0 {
                 assert!(visible("暂停配对"));
@@ -1656,6 +1707,49 @@ mod tests {
             }
         }
         app.selected = 0;
+        // Use the real checkbox with an active phone and two desktop connections.
+        for enabled in [false, true] {
+            let frame = ctx.run(RawInput::default(), |ctx| app.show(ctx));
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    if let Shape::Text(t) = &s.shape
+                        && t.galley.text() == "自动发现"
+                    {
+                        let p = t.pos + t.galley.size() / 2.;
+                        assert!(s.clip_rect.contains(p));
+                        return Some(p);
+                    }
+                    None
+                })
+                .expect("visible discovery switch");
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    RawInput {
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| app.show(ctx),
+                );
+            }
+            assert_eq!(home.known.lock().unwrap().enabled(), enabled);
+            let result = ctx.run(RawInput::default(), |ctx| app.show(ctx));
+            let stopped = result.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Text(t) if t.galley.text().contains("已停止广播"))
+            });
+            assert_eq!(stopped, !enabled);
+            assert!(app.views[0].qr.is_some());
+            assert!(app.views.iter().all(|v| v.state["connected"] == true));
+        }
         for (op, shown) in [("pause", false), ("invite", true)] {
             app.views[0].act(op, "");
             until(&mut app, &ctx, |a| {
