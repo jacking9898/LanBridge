@@ -3,6 +3,8 @@ const $=id=>document.getElementById(id);
 const show=(id,visible)=>$(id).hidden=!visible;
 const set=(id,str)=>$(id).textContent=str;
 const host=location.hostname==='127.0.0.1' && location.protocol==='http:';
+document.body.classList.add(host?'host':'guest');
+$(host?'hostArt':'guestArt').append($('connectionArt').content.cloneNode(true));
 const fragment=location.hash.slice(1);
 try{history.replaceState(null,'','/')}catch{}
 function saveKey(value){
@@ -21,7 +23,41 @@ function deviceType(){
  if(/Macintosh/.test(ua))return 'Mac';
  return /Linux/.test(ua)?'Linux':'Other';
 }
+// Only reuse a nickname the guest explicitly set in this tab and origin.
+function savedNickname(){
+ try{return sessionStorage.getItem('deviceNickname')||''}catch{return ''}
+}
+async function mobileModel(device){
+ const android=device==='Android'||device==='AndroidTablet';
+ if(!android&&device!=='iPhone'&&device!=='iPad')return '';
+ try{
+  if(navigator.userAgentData?.getHighEntropyValues){
+   const hints=await Promise.race([
+    navigator.userAgentData.getHighEntropyValues(['model']),
+    new Promise(resolve=>setTimeout(resolve,200))
+   ]);
+   if(hints?.model?.trim()&&hints.model!=='K')return hints.model.trim();
+  }
+ }catch{}
+ // Older Android browsers sometimes include the model just before Build/.
+ if(!android)return '';
+ return navigator.userAgent.match(/Android[^)]*;\s*([^;()]{1,64}?)\s+Build\//i)?.[1].trim()||'';
+}
+async function deviceHeaders(){
+ const device=deviceType(),headers={'X-Device':device};
+ try{
+  const nickname=savedNickname();
+  if(nickname&&nickname.length<=48)headers['X-Device-Nickname']=encodeURIComponent(nickname);
+  else{
+   const model=await mobileModel(device);
+   if(model&&model.length<=48)headers['X-Device-Model']=encodeURIComponent(model);
+  }
+ }catch{}
+ return headers;
+}
 const paths={
+ phone:'M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M10 18h4',
+ screen:'M2 5h20v13H2zM8 22h8m-4-4v4',
  upload:'M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4',
  tray:'M2 13 6 4h12l4 9v6q0 2-2 2H4q-2 0-2-2Zm0 0h6l2 3h4l2-3h6',
  copy:'M10 8h10q1 0 1 1v11q0 1-1 1H10q-1 0-1-1V9q0-1 1-1Zm5-4V3H3v12h2',
@@ -58,11 +94,12 @@ function pageTimings(){
 async function api(op,value='',body=null){
  const headers={'X-Session':key,'X-Value':value,'X-Generation':state?.generation||''};
  if(op==='join'){
-  headers['X-Device']=deviceType();
+  Object.assign(headers,await deviceHeaders());
   if(/^\d{6}$/.test(fragment)&&!state)Object.assign(headers,initialTimings);
  }
  if(op==='rename'){headers['X-Name']=encodeURIComponent(body);body=null}
- const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),10000);
+ const waitForUnlock=host&&['on','trust','certificate'].includes(op);
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),waitForUnlock?90000:10000);
  let res;
  try{res=await fetch('/api/'+op,{method:'POST',headers,body,signal:controller.signal})}
  finally{clearTimeout(timeout)}
@@ -133,8 +170,8 @@ function controls(){
  const enabled=!!(state?.pin||state?.connected);
  $('drop').disabled=$('sendText').disabled=busy||!enabled;
  $('text').disabled=!enabled;
- set('dropTitle',enabled?'选择或拖放文件':'先开启配对');
- set('dropNote',enabled?'支持多选，单个文件最大 4 GB':'开启后即可添加文件，等待对方连接');
+ set('dropTitle',busy?'正在发送…':!enabled?'先开启配对':host?'选择或拖放文件':'选择照片或文件');
+ set('dropNote',enabled?'可多选 · 单个文件最大 4 GB':'连接后即可发送文件或文字');
 }
 function deviceInfo(d){
  const info=make('div','info');
@@ -148,11 +185,19 @@ function renderDevices(s){
  lastDevices=id;$('devices').replaceChildren();
  for(const d of s.devices){
   const row=make('div','device');
-  row.append(deviceInfo(d));
+  const type=make('span','device-icon');
+  type.append(icon(['Windows','Mac','Linux'].includes(d.kind)?'screen':'phone'));
+  row.append(type,deviceInfo(d));
   if(host||d.mine){
    const rename=make('button','plain rename','改名');
-   rename.onclick=()=>ask('修改设备名称','所有已授权设备都能看到这个名称。','保存',
-    (ok,name)=>{if(ok&&name!==d.name)name?run('rename',d.id||'',name):toast('名称不能为空')},d.name);
+   const note=host?'所有已授权设备都能看到这个名称。':'所有已授权设备都能看到这个名称。本标签页重新连接此地址时会沿用昵称。';
+   rename.onclick=()=>ask('修改设备名称',note,'保存',async(ok,name)=>{
+    if(!ok||name===d.name)return;
+    if(!name){toast('名称不能为空');return}
+    if(await run('rename',d.id||'',name)&&!host){
+     try{sessionStorage.setItem('deviceNickname',name)}catch{}
+    }
+   },d.name);
    row.append(rename);
   }
   if(host){
@@ -200,7 +245,7 @@ function diagnostics(s){
   '还没看到新连接。若手机已超时，请检查当前地址、网络和防火墙。');
 }
 function render(s){
- if(s.waiting){show('join',true);show('pair',false);show('wait',true);set('verify',s.code);set('instructions',s.name+' · 等待主机确认，核对码为');return}
+ if(s.waiting){show('join',true);show('pair',false);show('wait',true);set('verify',s.code);set('joinTitle','等待电脑确认');set('instructions',s.name+' · 核对码');return}
  show('join',false);show('workspace',true);
  const live=!!(s.connected||s.pin);
  const ca=s.enrollment;
@@ -214,6 +259,7 @@ function render(s){
  }
  set('status',s.connected?'已授权 '+s.devices.length+' / '+s.capacity:s.pin?'等待连接':'未开启');$('status').classList.toggle('live',live);
  if(ca)set('status','证书设置中');
+ if(!host)set('status','已连接');
  show('setup',!live&&!ca);show('invite',!!s.pin);show('active',s.connected);show('off',live||!!s.address);
  set('off',!host?'断开本机':live?'结束共享':'关闭监听');
  if(host&&!ca)diagnostics(s);else show('diagnosis',false);
@@ -245,7 +291,7 @@ async function poll(){
   failed=0;state=s;show('offline',false);render(s);
  }catch(e){
   if(rid!==revision||stopped)return;
-  if(e.status===403){finish('连接已结束',host?'请从 Windows 系统托盘或 Mac 菜单栏的近传重新打开管理页。':'请重新扫描电脑上的二维码或刷新后输入配对码。');return}
+  if(e.status===403){finish('连接已结束',host?'请在近传桌面窗口点击“打开网页版”。':'请重新扫描电脑上的二维码或刷新后输入配对码。');return}
   if(++failed>=3){
    list([]);$('text').value='';lastList='';show('workspace',false);show('join',false);$('dialog').close();action=null;
    if(!host)set('offline','共享已结束或网络中断。如电脑已结束共享，请关闭此页或重新扫码。');
@@ -292,15 +338,17 @@ $('off').onclick=()=>ask(host?'结束共享？':'断开本机？',host||state.de
  }
 });
 $('quit').onclick=()=>ask('退出近传？','将关闭程序并清空临时内容。','退出程序',async ok=>{
- if(ok)try{await api('quit');finish('已退出近传','现在可以关闭本页面。')}catch{toast('请从系统托盘或菜单栏退出近传')}
+ if(ok)try{await api('quit');finish('已退出近传','现在可以关闭本页面。')}catch{toast('请关闭近传桌面窗口退出程序')}
 });
 async function join(){
- const btn=$('pair').querySelector('button');if(btn.disabled)return;btn.disabled=true;
+ const btn=$('pair').querySelector('button');if(btn.disabled)return;
+ show('joinError',false);btn.disabled=true;btn.textContent='正在申请…';
  try{
   const r=await api('join',$('code').value);
   key=r.token;saveKey(key);await poll()
- }catch(error){toast(error.status?error.message:'连接失败，请重试')}
- finally{btn.disabled=false}
+ }catch(error){
+  set('joinError',error.status?error.message:'连接失败，请检查网络后重试');show('joinError',true);
+ }finally{btn.disabled=false;btn.textContent='申请连接'}
 }
 $('pair').onsubmit=e=>{e.preventDefault();join()};
 function mode(file){
@@ -349,14 +397,14 @@ document.ondragover=e=>{e.preventDefault();if(!$('drop').disabled)$('drop').clas
 document.ondragleave=()=>$('drop').classList.remove('drag');
 document.ondrop=e=>{e.preventDefault();$('drop').classList.remove('drag');if(!$('dialog').open)send(Array.from(e.dataTransfer.files))};
 const initialTimings=host?{}:pageTimings();
-set('role',host?'本机管理 · '+document.querySelector('meta[name="version"]').content:'浏览器端');
+set('role',host?'本机管理 · '+document.querySelector('meta[name="version"]').content:'局域网直连');
 show('boot',false);
 if(host){
  show('quit',true);
- if(!key)finish('需要本机管理地址','请从 Windows 系统托盘或 Mac 菜单栏的近传重新打开管理页。');
+ if(!key)finish('需要本机管理地址','请在近传桌面窗口点击“打开网页版”。');
  else{networks();poll()}
 }else{
- $('role').classList.add('guest');
+ $('role').prepend(icon('lock'));
  window.addEventListener('hashchange',()=>{
   if(!key && /^#\d{6}$/.test(location.hash))location.reload();
  });

@@ -43,7 +43,13 @@ async function main(){
   return page
  };
  admin=await newTab(false);
- await admin.goto(url);await admin.waitForSelector('#on');await shot(admin,'start');
+ await admin.goto(url);await admin.waitForSelector('#on');
+ for(const width of [320,768,1024,1440]){
+  await admin.setViewportSize({width,height:860});
+  assert.ok(await admin.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ }
+ await admin.setViewportSize({width:1350,height:860});
+ await shot(admin,'start');
  assert.equal(await admin.locator('#identity,#certChoice').count(),0);
  assert.equal(await admin.locator('#net').count(),1);
  await admin.click('#certificate');await admin.waitForSelector('#caQr');await shot(admin,'certificate');
@@ -213,6 +219,11 @@ async function main(){
   const response=await fetch('/api/state',{method:'POST',headers:{'X-Session':sessionStorage.getItem('key')}});
   return (await response.json()).recent
  }),null);
+ for(const width of [320,390,768]){
+  await phone.setViewportSize({width,height:844});
+  assert.ok(await phone.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ }
+ await phone.setViewportSize({width:390,height:844});
  await shot(phone,'mobile');
  await assertDownload(phone,name,body);console.log('PASS host to guest');
  const f2=Buffer.alloc(2097153,111);
@@ -232,6 +243,7 @@ async function main(){
  assert.equal(await admin.innerText('#pin'),pin2);
  await phone.click('.rename');await phone.fill('#nickname','我的手机');await phone.click('#yes');
  await admin.locator('#devices').getByText('我的手机').waitFor();
+ await phone.waitForFunction(()=>sessionStorage.getItem('deviceNickname')==='我的手机');
  const tablet=await newTab(true,'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)');
  const laptop=await newTab(false,'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
  const readQr=async()=>{
@@ -264,7 +276,10 @@ async function main(){
   assert.equal(await p.locator('#devices small').count(),1);
  }));
  console.log('PASS QR decoding after pairing, two simultaneous requests, names + IP, three distinct sessions');
- const fourth=await newTab(false);
+ const fourth=await newTab(true,'Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36');
+ await fourth.addInitScript(()=>{
+  Object.defineProperty(navigator,'userAgentData',{value:{getHighEntropyValues:async()=>({model:'Pixel 9 Pro'})}});
+ });
  await fourth.goto(invite);await fourth.getByText(/3 个接入名额已满/).waitFor();
  const pages=[phone,tablet,laptop];
  await Promise.all(pages.map(async (p,n)=>{
@@ -294,7 +309,10 @@ async function main(){
  await admin.click('#inviteToggle');await admin.waitForSelector('#qr');
  const nextQr=await readQr();
  await fourth.goto(base);await fourth.goto(nextQr);await fourth.waitForSelector('#verify');
+ await admin.locator('.request').getByText('Pixel 9 Pro').waitFor();
  await admin.click('.allow');await fourth.waitForSelector('#active');
+ await admin.locator('#devices').getByText('Pixel 9 Pro').waitFor();
+ console.log('PASS Android model in pending and connected device lists');
  await tablet.click('#off');await tablet.click('#yes');await tablet.waitForSelector('#message');
  await admin.waitForSelector('#qr');
  await laptop.click('#words');await laptop.fill('#text','其他设备仍能传输');await laptop.click('#sendText');
@@ -325,11 +343,10 @@ async function main(){
  assert.equal(proc.exitCode,0);console.log('PASS exit');
  const report=fs.readFileSync(path.join(data,'logs','connection.log'),'utf8');
  for(const field of ['电脑根证书响应 HTTP 200','iPhone 描述文件响应 HTTP 200','证书设置页响应 HTTP 200','手动标记扫码开始','握手未完成','浏览器报告','配对页响应 HTTP 200','主机允许连接','局域网监听结束'])assert.ok(report.includes(field),field);
- for(const field of [url.split('#')[1],name,'私密内容','127.0.0.1','https://','X-Session','返回.bin'])assert.ok(!report.includes(field),'sensitive metadata leaked');
+ for(const field of ['Pixel 9 Pro','我的手机',url.split('#')[1],name,'私密内容','127.0.0.1','https://','X-Session','返回.bin'])assert.ok(!report.includes(field),'sensitive metadata leaked');
  assert.ok(!report.includes(' '+pin+' '));
  console.log('PASS sanitized local trace retained after shutdown');
 }
 main().catch(async e=>{console.error(e.message.slice(0,450));process.exitCode=1;
  for(const page of [admin,phone])if(page)console.log((await page.locator('body').innerText().catch(()=>'' )).slice(-280))
 }).finally(async()=>{if(browser)await browser.close();if(proc.exitCode==null)proc.kill()})
-

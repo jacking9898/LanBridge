@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>LanBridge</string>
+    <key>CFBundleDisplayName</key><string>近传</string>
+    <key>CFBundleExecutable</key><string>LanBridge</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIdentifier</key><string>local.lanbridge.desktop</string>
+    <key>CFBundleIconFile</key><string>LanBridge.icns</string>
+    <key>CFBundleVersion</key><string>__BUILD__</string>
+    <key>CFBundleShortVersionString</key><string>__VERSION__</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>近传在本地网络发现已开启配对的电脑，并接收您授权的设备连接。</string>
+</dict>
+</plist>

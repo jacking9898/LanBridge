@@ -1,0 +1,535 @@
+use tempfile::NamedTempFile as File;
+
+use crate::{identity::digest, lan::Network, names};
+use rand::{Rng, RngCore};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Write,
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+pub const LIMIT: u64 = 4 << 30;
+pub const CAP: usize = 3;
+pub fn secret() -> String {
+    let mut bytes = [0; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    digest(&bytes)
+}
+fn code() -> String {
+    format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000u32))
+}
+fn after(s: u64) -> Instant {
+    Instant::now() + Duration::from_secs(s)
+}
+fn left(end: Instant) -> u64 {
+    end.saturating_duration_since(Instant::now()).as_secs()
+}
+
+pub struct Device {
+    id: String,
+    token: String,
+    name: String,
+    kind: String,
+    custom: bool,
+    network_name: Option<String>,
+    ip: Ipv4Addr,
+    code: String,
+    end: Instant,
+    pub cancel: CancellationToken,
+}
+impl Device {
+    fn display(&self, host: bool) -> &str {
+        // Reverse DNS can identify a user. Keep it on the host.
+        if host && let Some(label) = &self.network_name {
+            return label;
+        }
+        &self.name
+    }
+}
+pub struct Item {
+    pub id: String,
+    pub owner: String,
+    pub name: String,
+    pub size: u64,
+    pub text: Option<String>,
+    pub file: Option<Arc<File>>,
+}
+pub struct Session {
+    pub net: Network,
+    pub address: String,
+    pub port: u16,
+    pub root: Vec<u8>,
+    pub fingerprint: String,
+    pub setup: Option<Value>,
+    pub cancel: CancellationToken,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+pub struct Room {
+    pub session: Option<Session>,
+    pub generation: String,
+    pub pin: Option<String>,
+    pub pending: Vec<Device>,
+    pub devices: Vec<Device>,
+    pub items: Vec<Item>,
+    pub writing: HashMap<String, u64>,
+    pub expiry: Instant,
+    pub invite: Instant,
+    attempts: VecDeque<Instant>,
+    serial: u32,
+    pub recent: VecDeque<Value>,
+    pub mark: Option<Instant>,
+    pub log: PathBuf,
+    pub log_failed: bool,
+}
+impl Room {
+    pub fn new(test: bool) -> Self {
+        let home = if test {
+            std::env::temp_dir()
+        } else {
+            crate::vault::directory()
+                .unwrap_or_default()
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .to_owned()
+        };
+        Self {
+            session: None,
+            generation: secret(),
+            pin: None,
+            pending: vec![],
+            devices: vec![],
+            items: vec![],
+            writing: HashMap::new(),
+            expiry: Instant::now(),
+            invite: Instant::now(),
+            attempts: VecDeque::new(),
+            serial: 0,
+            recent: VecDeque::new(),
+            mark: None,
+            log: home.join("logs/connection.log"),
+            log_failed: false,
+        }
+    }
+    // Only call with fixed stages and numeric timings. Never log addresses or session data.
+    pub fn record(&mut self, stage: impl Into<String>) {
+        let stage = stage.into();
+        let now = time::OffsetDateTime::now_utc();
+        let stamp = format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            now.hour(),
+            now.minute(),
+            now.second(),
+            now.millisecond()
+        );
+        self.recent
+            .push_front(json!({"stage":stage,"connection":0,"ip":"","time":stamp}));
+        self.recent.truncate(100);
+        if !self.log_failed {
+            self.log_failed = (|| -> std::io::Result<()> {
+                std::fs::create_dir_all(self.log.parent().unwrap())?;
+                if self.log.metadata().is_ok_and(|m| m.len() >= 262144) {
+                    std::fs::rename(&self.log, self.log.with_extension("log.1"))?;
+                }
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.log)?,
+                    "{} {stamp} UTC  {stage}",
+                    now.date()
+                )
+            })()
+            .is_err()
+        }
+    }
+    pub fn open(&mut self) {
+        let mut next = code();
+        while self.pin.as_ref() == Some(&next) {
+            next = code()
+        }
+        self.pin = Some(next);
+        self.invite = after(300)
+    }
+    pub fn clear(&mut self) {
+        if self.session.take().is_some() {
+            self.record("局域网监听结束");
+        }
+        self.generation = secret();
+        self.items.clear();
+        self.devices.clear();
+        self.pin = None;
+        self.pending.clear();
+        self.attempts.clear();
+        self.writing.clear();
+        self.mark = None;
+        self.serial = 0;
+    }
+    pub fn tick(&mut self) {
+        self.pending.retain(|d| d.end > Instant::now());
+        if self.session.is_none() {
+            return;
+        }
+        if self.devices.is_empty() && self.invite <= Instant::now()
+            || !self.devices.is_empty() && self.expiry <= Instant::now()
+        {
+            self.clear()
+        } else if self.pin.is_some() && self.invite <= Instant::now() {
+            self.open()
+        }
+    }
+    pub fn owner(&self, token: &str, ip: Ipv4Addr) -> Option<&str> {
+        self.devices
+            .iter()
+            .find(|d| d.token == token && d.ip == ip)
+            .map(|d| d.id.as_str())
+    }
+    pub fn valid(&self, id: &str) -> bool {
+        id == "host" || self.devices.iter().any(|d| d.id == id)
+    }
+    pub fn cancellation(&self, id: &str) -> Option<CancellationToken> {
+        if id == "host" {
+            self.session.as_ref().map(|s| s.cancel.clone())
+        } else {
+            self.devices
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.cancel.clone())
+        }
+    }
+    fn taken(&self, name: &str, except: &str) -> bool {
+        let lower = name.to_lowercase();
+        self.devices.iter().chain(&self.pending).any(|d| {
+            d.id != except
+                && (d.name.to_lowercase() == lower || d.display(true).to_lowercase() == lower)
+        })
+    }
+
+    fn unique(&self, base: &str, except: &str) -> String {
+        if !self.taken(base, except) {
+            return base.to_owned();
+        }
+        let stem: String = base.chars().take(21).collect();
+        for i in 2.. {
+            let candidate = format!("{} {i:02}", stem.trim_end());
+            if !self.taken(&candidate, except) {
+                return candidate;
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn lookup_ip(&self, id: &str) -> Option<Ipv4Addr> {
+        self.devices
+            .iter()
+            .find(|d| d.id == id && !d.custom)
+            .map(|d| d.ip)
+    }
+
+    pub fn set_network_name(&mut self, id: &str, label: &str) {
+        let Some(index) = self.devices.iter().position(|d| d.id == id && !d.custom) else {
+            return;
+        };
+        self.devices[index].network_name = Some(self.unique(label, id));
+    }
+
+    pub fn join(
+        &mut self,
+        ip: Ipv4Addr,
+        pin: &str,
+        device: &str,
+        model: &str,
+        nickname: &str,
+    ) -> Result<Value, &'static str> {
+        if self.devices.len() + self.pending.len() >= CAP {
+            return Err("3 个接入名额已满");
+        }
+        while self
+            .attempts
+            .front()
+            .is_some_and(|t| t.elapsed().as_secs() >= 60)
+        {
+            self.attempts.pop_front();
+        }
+        if self.attempts.len() >= 8 {
+            return Err("尝试过多，请稍后再试");
+        }
+        self.attempts.push_back(Instant::now());
+        if self.pin.as_deref() != Some(pin) {
+            return Err("配对码不正确或已过期");
+        }
+        let kind = match device {
+            "iPhone" | "iPad" | "Windows" | "Mac" | "Linux" => device,
+            "AndroidTablet" => "安卓平板",
+            "Android" => "安卓手机",
+            _ => "设备",
+        };
+        self.serial += 1;
+        let nickname = names::label(nickname);
+        let fallback = format!("{kind} {:02}", self.serial);
+        let name = self.unique(
+            nickname
+                .or_else(|| names::model(model))
+                .unwrap_or(&fallback),
+            "",
+        );
+        let mut check = code();
+        while self.pending.iter().any(|d| d.code == check) {
+            check = code()
+        }
+        let token = secret();
+        let reply = json!({"token":token,"code":check});
+        self.pending.push(Device {
+            id: secret(),
+            token,
+            code: check,
+            ip,
+            name,
+            kind: kind.to_owned(),
+            custom: nickname.is_some(),
+            network_name: None,
+            end: after(60),
+            cancel: self.session.as_ref().unwrap().cancel.child_token(),
+        });
+        Ok(reply)
+    }
+    pub fn waiting(&self, token: &str, ip: Ipv4Addr) -> Option<Value> {
+        self.pending
+            .iter()
+            .find(|d| d.token == token && d.ip == ip)
+            .map(|d| json!({"waiting":true,"name":d.name,"code":d.code}))
+    }
+    pub fn touch(&mut self) {
+        if !self.devices.is_empty() {
+            self.expiry = after(1800)
+        }
+    }
+    pub fn action(
+        &mut self,
+        who: &str,
+        op: &str,
+        id: &str,
+        label: &str,
+        generation: &str,
+    ) -> Result<(), &'static str> {
+        let host = who == "host";
+        match op {
+            "allow" | "reject" if host && self.pin.is_some() => {
+                let index = self
+                    .pending
+                    .iter()
+                    .position(|d| d.id == id)
+                    .ok_or("申请已失效")?;
+                let d = self.pending.remove(index);
+                if op == "allow" && self.devices.len() < CAP {
+                    self.devices.push(d);
+                    self.touch();
+                    if self.devices.len() == CAP {
+                        self.pin = None
+                    }
+                    self.record("主机允许连接")
+                } else {
+                    self.open();
+                    self.record("主机拒绝连接")
+                }
+            }
+            "invite" | "pause" if host && (1..CAP).contains(&self.devices.len()) => {
+                if op == "pause" {
+                    self.pin = None;
+                    self.pending.clear()
+                } else if self.pin.is_none() {
+                    self.open()
+                }
+            }
+            "mark" if host && self.pin.is_some() && self.generation == generation => {
+                self.mark = Some(Instant::now());
+                self.record("手动标记扫码开始")
+            }
+            "renew"
+                if host
+                    && self.pin.as_deref() == Some(id)
+                    && self.generation == generation
+                    && self.devices.is_empty() =>
+            {
+                self.invite = after(300)
+            }
+            "kick" | "leave" if (op == "kick") == host => {
+                let target = if host { id } else { who };
+                let index = self
+                    .devices
+                    .iter()
+                    .position(|d| d.id == target)
+                    .ok_or("已断开")?;
+                self.devices.remove(index).cancel.cancel();
+                self.items.retain(|i| i.owner != target);
+                if self.devices.is_empty() {
+                    let old = self.session.take();
+                    self.clear();
+                    self.record("局域网监听结束");
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        drop(old);
+                    });
+                } else if self.devices.len() == CAP - 1 {
+                    self.open()
+                }
+            }
+            "rename" => {
+                let target = if host { id } else { who };
+                let name = label.trim();
+                if names::label(name).is_none() || self.taken(name, target) {
+                    return Err("设备名无效或重复");
+                }
+                let device = self
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.id == target)
+                    .ok_or("已断开")?;
+                device.name = name.to_string();
+                device.custom = true;
+                device.network_name = None;
+            }
+            "remove" => {
+                let i = self
+                    .items
+                    .iter()
+                    .position(|i| i.id == id && (host || i.owner == who))
+                    .ok_or("无法撤回")?;
+                self.items.remove(i);
+            }
+            _ => return Err("操作不可用"),
+        }
+        Ok(())
+    }
+    pub fn state(&self, who: &str) -> Value {
+        let host = who == "host";
+        let s = self.session.as_ref().filter(|_| host);
+        let enrollment = s.and_then(|s| s.setup.as_ref());
+        let sharing = s.filter(|s| s.setup.is_none());
+        let name = |owner: &str| {
+            self.devices
+                .iter()
+                .find(|d| d.id == owner)
+                .map_or("主机", |d| d.display(host))
+        };
+        let devices: Vec<_> = self
+            .devices
+            .iter()
+            .map(|d| {
+                json!({"id":host.then_some(&d.id),"mine":who==d.id,
+            "name":d.display(host),"kind":d.kind,"ip":(host||who==d.id).then_some(d.ip)})
+            })
+            .collect();
+        let requests: Vec<_> = self
+            .pending
+            .iter()
+            .map(|d| json!({"id":d.id,"name":d.name,"ip":d.ip,"code":d.code}))
+            .collect();
+        let items: Vec<_> = self
+            .items
+            .iter()
+            .map(|i| {
+                json!({"name":i.name,"id":i.id,"text":i.text,"size":i.size,
+            "sender":name(&i.owner),"mine":i.owner==who})
+            })
+            .collect();
+        json!({"connected":!devices.is_empty(),"capacity":CAP,"self":name(who),"devices":devices,"items":items,
+            "generation":self.generation,"pin":host.then_some(&self.pin),"requests":host.then_some(requests),
+            "recent":host.then_some(&self.recent),"logPath":(host&&!self.log_failed).then_some(&self.log),
+            "inviteSeconds":left(self.invite),"seconds":left(self.expiry),"setupSeconds":left(self.invite),
+            "enrollment":enrollment,"address":sharing.map(|s|&s.address),"fingerprint":sharing.map(|s|&s.fingerprint),
+            "rootFingerprint":sharing.map(|s|digest(&s.root))})
+    }
+}
+pub(crate) fn clean(name: &str, max: usize) -> bool {
+    !name.is_empty()&&name.chars().count()<=max&&!name.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200b}'..='\u{200f}'|'\u{feff}'))
+}
+pub fn filename(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    clean(name, 240)
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.ends_with(['.', ' '])
+        && !matches!(base.as_str(), "COM" | "LPT")
+        && !matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !(base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && base.as_bytes()[3].is_ascii_digit())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_priority_privacy_and_stale_results() {
+        let mut room = Room::new(true);
+        room.log_failed = true;
+        room.session = Some(Session {
+            net: crate::lan::networks(true).remove(0),
+            address: String::new(),
+            port: 0,
+            root: vec![],
+            fingerprint: String::new(),
+            setup: None,
+            cancel: CancellationToken::new(),
+        });
+        room.open();
+
+        let ip = Ipv4Addr::LOCALHOST;
+        let connect = |r: &mut Room, model: &str, nickname: &str| {
+            let pin = r.pin.clone().unwrap();
+            r.join(ip, &pin, "Android", model, nickname).unwrap();
+            let id = r.pending.last().unwrap().id.clone();
+            assert!(r.lookup_ip(&id).is_none());
+            r.action("host", "allow", &id, "", "").unwrap();
+            id
+        };
+        let a = connect(&mut room, "Pixel 8", "");
+        let b = connect(&mut room, "Pixel 8", "");
+        let c = connect(&mut room, "Pixel 9", "小宋的手机");
+        assert_eq!(room.devices[0].name, "Pixel 8");
+        assert_eq!(room.devices[1].name, "Pixel 8 02");
+        assert_eq!(room.lookup_ip(&a), Some(ip));
+        assert_eq!(room.lookup_ip(&c), None);
+        room.set_network_name(&c, "ignored");
+        room.set_network_name(&a, "Song-Phone");
+        assert_eq!(room.state("host")["devices"][0]["name"], "Song-Phone");
+        assert_eq!(room.state(&b)["devices"][0]["name"], "Pixel 8");
+        assert_eq!(room.state(&c)["self"], "小宋的手机");
+        assert!(room.action("host", "rename", &b, "song-phone", "").is_err());
+        room.action("host", "rename", &a, "工作手机", "").unwrap();
+        room.set_network_name(&a, "late");
+        assert_eq!(room.state("host")["devices"][0]["name"], "工作手机");
+        room.action("host", "kick", &a, "", "").unwrap();
+        let d = connect(&mut room, "K", "主机");
+        room.set_network_name(&a, "stale");
+        assert_eq!(room.state(&d)["self"], "安卓手机 04");
+    }
+    #[test]
+    fn safe_filenames() {
+        for path in [
+            "..",
+            "a/b",
+            "..\\file",
+            "CON.txt",
+            "lpt1",
+            "foo:bar",
+            "a\u{202e}b",
+        ] {
+            assert!(!super::filename(path))
+        }
+        assert!(super::filename("测试 🐟.txt"))
+    }
+}

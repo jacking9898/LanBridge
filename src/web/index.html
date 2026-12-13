@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="version" content="__VERSION__">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a0f1a">
 <title>近传 · LanBridge</title>
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/style.css">
@@ -11,6 +12,30 @@
 <script defer src="/app.js"></script>
 </head>
 <body>
+<template id="connectionArt"><svg viewBox="0 0 320 144" width="320" height="144" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="screen" x2="1" y2="1"><stop stop-color="#2655ab"/><stop offset="1" stop-color="#102343"/></linearGradient>
+      <linearGradient id="beam"><stop stop-color="#396df9"/><stop offset="1" stop-color="#79f3ff"/></linearGradient>
+      <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".85" fill="#69baff" opacity=".28"/></pattern>
+    </defs>
+    <path fill="url(#grid)" d="M0 0h320v144H0z"/>
+    <g stroke="#478dff" opacity=".4">
+      <ellipse cx="160" cy="111" rx="137" ry="24"/><ellipse cx="160" cy="111" rx="106" ry="17"/>
+      <path d="M16 47h12m-6-6v12M281 89h12m-6-6v12M170 20h8m-4-4v8"/>
+    </g>
+    <g stroke-linejoin="round">
+      <path d="M40 102V39q0-6 6-6h97q6 0 6 6v63" fill="#131f3a" stroke="#99ceff" stroke-width="2"/>
+      <rect x="46" y="39" width="97" height="58" rx="2" fill="url(#screen)"/>
+      <path d="M30 102h129l-5 6H35z" fill="#5794f3" stroke="#b3d8ff" stroke-width="1.5"/>
+      <path d="M74 53h17l6 6h17v24H74z" fill="#4584f1"/><path d="M74 83l5-20h41l-5 20z" fill="#85eaff"/>
+      <rect x="218" y="23" width="49" height="91" rx="9" fill="#132847" stroke="#9aeaff" stroke-width="2"/>
+      <rect x="222" y="27" width="41" height="83" rx="6" fill="url(#screen)"/>
+      <path d="M236 31h13m-14 74h15" stroke="#bbedff" stroke-width="2.5" stroke-linecap="round"/>
+      <path d="m232 69 7 7 14-16" stroke="#5ff6d0" stroke-width="3" stroke-linecap="round"/>
+      <path d="M145 61h64l-6-6m13 21h-62l6 6" stroke="url(#beam)" stroke-width="2" stroke-linecap="round"/>
+      <path class="signal" stroke="#cdfaff" stroke-width="3" stroke-dasharray="6 26" d="M147 61h56m13 15h-59"/>
+    </g>
+  </svg></template>
 <header><div class="wrap bar">
   <div class="brand"><img src="/icon.svg" width="40" height="40" alt="">近传<span>LanBridge</span></div>
   <span id="role"></span><button class="plain" id="quit" hidden>退出程序</button>
@@ -20,28 +45,19 @@
 <div id="offline" hidden role="alert">与电脑的连接中断，正在重新连接…</div>
 <div id="message" hidden class="sheet center"><h2 id="notice"></h2><p id="detail"></p></div>
 <section id="join" hidden class="sheet center">
-  <img src="/icon.svg" width="52" height="52" alt="">
-  <h1>连接电脑</h1><p id="instructions">输入电脑上显示的 6 位配对码</p>
-  <form id="pair"><input id="code" aria-label="配对码" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off" placeholder="000000">
+  <div class="art" id="guestArt"></div>
+  <h1 id="joinTitle">连接电脑</h1><p id="instructions">输入电脑上显示的 6 位配对码</p>
+  <form id="pair"><input type="text" id="code" aria-label="配对码" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off" placeholder="000000">
   <button class="primary full">申请连接</button></form>
-  <div id="wait" hidden><b class="digits" id="verify"></b><p>请在电脑上核对以上数字，并允许连接。</p></div>
+  <p id="joinError" role="alert" hidden></p>
+  <div id="wait" hidden role="status"><b class="digits" id="verify"></b><p>和电脑上的核对码一致后，点「允许连接」。</p></div>
 </section>
 <div id="workspace" hidden>
 <div class="title"><h1>局域网互传</h1><div class="badge" id="status">未开启</div></div>
 <div class="layout">
 <aside class="sheet">
   <div id="setup" hidden>
-    <div class="art">
-      <svg viewBox="0 0 300 170" fill="none" aria-hidden="true">
-      <g stroke="#58ba99" stroke-opacity=".23"><circle cx="150" cy="85" r="67"/><circle cx="150" cy="85" r="94"/><circle cx="150" cy="85" r="122"/></g>
-      <g fill="#99f2c3"><circle cx="77" cy="26" r="3"/><circle cx="257" cy="141" r="3"/><circle cx="123" cy="147" r="2"/></g>
-      <g stroke="#ecfff5" stroke-width="3.5" stroke-linejoin="round">
-      <rect x="45" y="51" width="107" height="68" rx="7" fill="#145852"/><path d="M35 119h127q-2 8-10 8H45q-8 0-10-8Z" fill="#ecfff5"/>
-      <rect x="204" y="42" width="48" height="86" rx="9" fill="#145852"/><path d="M222 119h12M223 50h10" stroke-linecap="round"/></g>
-      <path d="M79 72h14l5 5h19v23H79Z" fill="#88eebe"/><path d="M79 100l5-19h37l-5 19Z" fill="#c0ffdc"/>
-      <g stroke="#87f5bd" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M164 78h27l-7-7m7 21h-27l7 7M218 85l7 7 13-14"/></g>
-      </svg>
-    </div>
+    <div class="art" id="hostArt"></div>
     <h2>连接你的设备</h2>
     <p>在同一局域网内扫码或打开链接，最多可同时接入 3 台设备。</p>
     <label for="net">本机网络</label><div class="netrow"><select id="net"></select><button id="refresh" class="soft" title="刷新网卡" aria-label="刷新网卡" data-i="refresh"></button></div>
@@ -110,33 +126,39 @@
     <p class="certNote">完成后点「已完成信任，开启配对」，使用新的 HTTPS 地址或配对二维码连接。下次可直接开启配对。</p>
   </section>
   <section id="requests" class="sheet" hidden aria-live="polite">
-    <h2>待确认的设备</h2>
+    <h2 data-i="link">待确认的设备</h2>
     <p>核对设备上的 6 位数字后再允许连接。新设备可查看共享区已有的全部内容。</p>
     <div id="queue"></div>
   </section>
   <section class="sheet send" id="sendPanel">
-    <div class="spread"><h2>发送内容</h2><div class="tabs"><button id="files" aria-pressed="true">文件</button><button id="words" aria-pressed="false">文字</button></div></div>
+    <div class="spread"><h2 data-i="upload">发送内容</h2><div class="tabs"><button id="files" aria-pressed="true">文件</button><button id="words" aria-pressed="false">文字</button></div></div>
     <button class="drop" id="drop">
-      <span class="upload" data-i="upload"></span>
-      <b id="dropTitle">选择或拖放文件</b><span id="dropNote">支持多选，单个文件最大 4 GB</span>
+      <svg class="upload" width="82" height="65" viewBox="0 0 82 65" aria-hidden="true" fill="none">
+        <path d="M11 14q0-4 4-4h20l7 7h23q5 0 5 5v32H11Z" fill="#305bc1" stroke="#588cf6"/>
+        <rect x="20" y="8" width="42" height="39" rx="4" transform="rotate(8 41 27)" fill="#b6e9ff"/>
+        <path d="M25 15l26 4m-27 1 17 3" stroke="#5484cc" stroke-width="2"/>
+        <path d="M9 25h64q4 0 3 5l-5 25q-1 4-5 4H16q-4 0-5-4L6 30q-1-5 3-5Z" fill="#3169df" stroke="#72caff" stroke-width="1.5"/>
+        <path d="M41 50V34m-7 7 7-7 7 7" stroke="#effaff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <b id="dropTitle">选择文件</b><span id="dropNote">支持多选，单个文件最大 4 GB</span>
     </button>
-    <input id="picker" type="file" multiple hidden>
+    <input id="picker" type="file" aria-label="选择文件" multiple hidden>
     <div id="editor" hidden><textarea id="text" maxlength="16000" placeholder="输入或粘贴要传送的文字…" aria-label="要发送的文字"></textarea><div class="spread"><small>最多 16 KB</small><button class="primary" id="sendText">发送文字</button></div></div>
-    <div id="progress" hidden><div class="spread"><span id="filename"></span><button class="plain" id="cancel">取消</button></div><progress max="100" value="0"></progress></div>
+    <div id="progress" hidden><div class="spread"><span id="filename"></span><button class="plain" id="cancel">取消</button></div><progress aria-label="上传进度" max="100" value="0"></progress></div>
   </section>
   <section class="sheet list">
-    <div class="spread"><h2>共享区 <span id="count">0</span></h2><small>所有已授权设备可见</small></div>
-    <div id="empty"><span data-i="tray"></span><p>还没有文件或文字</p></div>
+    <div class="spread"><h2 data-i="tray">共享区 <span id="count">0</span></h2><small>所有已授权设备可见</small></div>
+    <div id="empty"><span data-i="tray"></span><p>还没有文件或文字</p><small>收到的内容会出现在这里</small></div>
     <div id="items"></div>
   </section>
 </div>
 </div>
-<footer><span data-i="lock"></span>局域网 HTTPS 传输 · 最多接入 3 台设备 · 结束前请下载保存</footer>
+<footer><span data-i="lock"></span>局域网 HTTPS 传输 · 结束共享前请下载保存</footer>
 </div>
 </main>
-<dialog id="dialog">
+<dialog id="dialog" aria-labelledby="question" aria-describedby="explain">
 <h2 id="question"></h2><p id="explain"></p>
-<input id="nickname" maxlength="24" aria-label="设备名称" hidden>
+<input type="text" id="nickname" maxlength="24" aria-label="设备名称" hidden>
 <div class="actions"><button class="soft" id="no">取消</button><button class="primary" id="yes">确定</button></div>
 </dialog>
 <div id="toast" hidden role="status"></div>

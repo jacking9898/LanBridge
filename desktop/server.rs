@@ -1,0 +1,250 @@
+use crate::{
+    http, identity, lan,
+    room::{Room, Session, secret},
+};
+use anyhow::{Context, Result, ensure};
+use axum::{Extension, Router};
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use serde_json::json;
+use std::{
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::TcpListener,
+    sync::Semaphore,
+    time::{sleep, timeout},
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+pub struct Server {
+    pub room: Arc<Mutex<Room>>,
+    pub admin: String,
+    pub test: bool,
+    pub exit: CancellationToken,
+    config: Arc<tokio::sync::Mutex<()>>,
+    unlock: Arc<Mutex<crate::vault::Session>>,
+}
+#[derive(Clone)]
+pub struct Endpoint {
+    pub server: Server,
+    pub origin: String,
+    pub host: bool,
+    pub setup: bool,
+    pub cancel: CancellationToken,
+}
+impl Server {
+    pub async fn start(test: bool) -> Result<(Self, String)> {
+        let server = Self {
+            room: Arc::new(Mutex::new(Room::new(test))),
+            admin: secret(),
+            test,
+            exit: CancellationToken::new(),
+            config: Default::default(),
+            unlock: Default::default(),
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = format!("http://{}", listener.local_addr()?);
+        let endpoint = Endpoint {
+            server: server.clone(),
+            host: true,
+            origin: address.clone(),
+            setup: false,
+            cancel: server.exit.clone(),
+        };
+        spawn_listener(listener, endpoint, None, None);
+        let s = server.clone();
+        tokio::spawn(async move {
+            let mut last = Instant::now() - Duration::from_secs(2);
+            loop {
+                tokio::select! {_=s.exit.cancelled()=>break,_=sleep(Duration::from_millis(400))=>{}}
+                let mut r = s.room.lock().unwrap();
+                r.tick();
+                if !test
+                    && r.pin.is_some()
+                    && last.elapsed().as_secs() >= 2
+                    && let Some(session) = &r.session
+                {
+                    let _ = lan::announce(&session.net, session.port, &session.root);
+                    last = Instant::now()
+                }
+            }
+        });
+        Ok((server, address))
+    }
+    pub fn shutdown(&self) {
+        self.exit.cancel();
+        self.room.lock().unwrap().clear();
+        // A pending authentication runs on a worker; it drops its own copy on completion.
+        if let Ok(mut session) = self.unlock.try_lock() {
+            session.clear();
+        }
+    }
+    pub async fn configure(&self, op: &str, ip: &str) -> Result<()> {
+        let _config = self.config.lock().await;
+        if op == "off" {
+            self.room.lock().unwrap().clear();
+            return Ok(());
+        }
+        let net = lan::networks(self.test)
+            .into_iter()
+            .find(|n| n.ip.to_string() == ip)
+            .context("找不到网卡，请刷新")?;
+        let addr = net.ip;
+        let test = self.test;
+        let setup = op == "certificate";
+        {
+            let r = self.room.lock().unwrap();
+            ensure!(r.devices.is_empty() && r.pin.is_none(), "请先结束共享");
+            if op == "trust" {
+                ensure!(
+                    r.session
+                        .as_ref()
+                        .is_some_and(|s| s.setup.is_some() && s.net.ip == addr),
+                    "证书设置已结束"
+                )
+            }
+        }
+        // Keychain and local authentication can block while macOS prompts the user.
+        // Never hold the room lock or block the AppKit thread during authentication.
+        let unlock = self.unlock.clone();
+        let exit = self.exit.clone();
+        let id = tokio::task::spawn_blocking(move || {
+            let mut session = unlock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("授权状态不可用，请重启近传"))?;
+            ensure!(!exit.is_cancelled(), "近传已退出");
+            let result = identity::load(addr, test, &mut session);
+            if exit.is_cancelled() {
+                session.clear();
+            }
+            result
+        })
+        .await??;
+        ensure!(!self.exit.is_cancelled(), "近传已退出");
+        let listener = TcpListener::bind((addr, 0)).await?;
+        let socket = listener.local_addr()?;
+        let origin = format!("{}://{}", if setup { "http" } else { "https" }, socket);
+        let cancel = CancellationToken::new();
+        let endpoint = Endpoint {
+            server: self.clone(),
+            origin: origin.clone(),
+            host: false,
+            setup,
+            cancel: cancel.clone(),
+        };
+        let config=setup.then(||json!({"url":format!("{origin}/"),"ip":addr,"name":id.name,
+            "fingerprint":identity::digest(&id.root),"validUntil":id.until,"visits":0,"downloads":0,"response":null}));
+        {
+            let mut r = self.room.lock().unwrap();
+            ensure!(!self.exit.is_cancelled(), "近传已退出");
+            r.clear();
+            r.recent.clear();
+            r.session = Some(Session {
+                net: net.clone(),
+                address: origin,
+                port: socket.port(),
+                root: id.root,
+                fingerprint: id.fingerprint,
+                setup: config,
+                cancel,
+            });
+            if setup {
+                r.invite = Instant::now() + Duration::from_secs(480)
+            } else {
+                r.open();
+                r.record("开启配对")
+            }
+        }
+        spawn_listener(listener, endpoint, Some(net), (!setup).then_some(id.tls));
+        Ok(())
+    }
+}
+
+fn spawn_listener(
+    listener: TcpListener,
+    endpoint: Endpoint,
+    net: Option<lan::Network>,
+    tls: Option<TlsAcceptor>,
+) {
+    tokio::spawn(serve(listener, endpoint, net, tls));
+}
+
+async fn serve(
+    listener: TcpListener,
+    endpoint: Endpoint,
+    net: Option<lan::Network>,
+    tls: Option<TlsAcceptor>,
+) {
+    let limits = Arc::new(Semaphore::new(if endpoint.setup { 12 } else { 48 }));
+    let router = Router::new()
+        .fallback(http::handler)
+        .with_state(endpoint.clone());
+    loop {
+        let accepted = tokio::select! {biased; _=endpoint.cancel.cancelled()=>break,conn=listener.accept()=>conn};
+        let Ok((stream, peer)) = accepted else {
+            sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let std::net::IpAddr::V4(ip) = peer.ip() else {
+            continue;
+        };
+        if net.as_ref().is_some_and(|n| !n.accepts(ip)) {
+            continue;
+        }
+        let Ok(permit) = limits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let router = router.clone().layer(Extension(ip));
+        let ep = endpoint.clone();
+        let tls = tls.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let connection = async {
+                if let Some(tls) = tls {
+                    let start = Instant::now();
+                    {
+                        let mut r = ep.server.room.lock().unwrap();
+                        let elapsed = r.mark.map_or(String::new(), |m| {
+                            format!(" · 距手动标记 {} ms", m.elapsed().as_millis())
+                        });
+                        r.record(format!("已连到主机{elapsed}"));
+                    }
+                    let handshake = timeout(Duration::from_secs(12), tls.accept(stream)).await;
+                    let elapsed = start.elapsed().as_millis();
+                    if let Ok(Ok(stream)) = handshake {
+                        ep.server
+                            .room
+                            .lock()
+                            .unwrap()
+                            .record(format!("已建立 HTTPS 连接 · {elapsed} ms"));
+                        http1(stream, router).await
+                    } else {
+                        ep.server
+                            .room
+                            .lock()
+                            .unwrap()
+                            .record(format!("HTTPS 握手未完成 · {elapsed} ms"))
+                    }
+                } else {
+                    http1(stream, router).await
+                }
+            };
+            tokio::select! {_=connection=>{},_=ep.cancel.cancelled()=>{}}
+        });
+    }
+}
+async fn http1<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    io: T,
+    app: Router,
+) {
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(15))
+        .serve_connection(TokioIo::new(io), TowerToHyperService::new(app))
+        .await;
+}
