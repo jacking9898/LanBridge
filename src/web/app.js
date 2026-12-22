@@ -77,7 +77,7 @@ function icon(k){
 document.querySelectorAll('[data-i]').forEach(el=>el.prepend(icon(el.dataset.i)));
 function toast(s){set('toast',s);show('toast',true);clearTimeout(timer);timer=setTimeout(()=>show('toast',false),4000)}
 function finish(title,description){
- stopped=true;seal.clear();current?.abort();clearTimeout(pollTimer);$('dialog').close();saveKey('');
+ stopped=true;closeSave?.();seal.clear();current?.abort();clearTimeout(pollTimer);$('dialog').close();saveKey('');
  for(const id of ['workspace','join','offline','quit'])show(id,false);
  $('items').replaceChildren();$('text').value='';$('targets').replaceChildren();$('keyCodes').replaceChildren();
  action=null;key='';state=null;set('notice',title);set('detail',description);show('message',true);
@@ -155,7 +155,7 @@ function list(items){
   const row=make('div','row'),info=make('div','info'),type=make('span','filetype'+(i.text?' note':''));
   type.append(icon(i.text?'note':'file'));
   info.append(make('b','',i.text||i.name),make('small','',(i.mine?'我发送的':i.sender)+' · '+size(i.size)));
-  const save=make('button','soft',i.text?'复制':'下载');save.prepend(icon(i.text?'copy':'download'));
+  const save=make('button','soft',i.text?'复制':mobileSave()?'保存':'下载');save.prepend(icon(i.text?'copy':'download'));
   save.onclick=()=>i.text?copy(i.text):download(i);
   row.append(type,info,save);
   if(i.mine===true){
@@ -369,7 +369,7 @@ async function poll(){
   await seal.unlock(s,rid);
   if(rid!==revision||stopped)return;
   if(state?.generation && s.generation!==state.generation && !state.enrollment){
-   current?.abort();$('text').value='';toast('共享已结束，临时内容已清空');
+   current?.abort();closeSave?.();$('text').value='';toast('共享已结束，临时内容已清空');
   }
   failed=0;state=s;show('offline',false);render(s);
  }catch(e){
@@ -581,6 +581,97 @@ async function send(files){
  }catch(e){toast((n?'已发送 '+n+' 个。':'')+e.message)}
  finally{endTransfer()}
 }
+function mobileSave(){return ['iPhone','iPad','Android','AndroidTablet'].includes(deviceType())}
+// Only inert, commonly supported media formats are previewed; never HTML or SVG.
+function saveMime(name){
+ const ext=name.split('.').pop().toLowerCase();
+ const types={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',gif:'image/gif',webp:'image/webp',heic:'image/heic',heif:'image/heif',mp4:'video/mp4',mov:'video/quicktime',m4v:'video/mp4'};
+ return Object.hasOwn(types,ext)?types[ext]:'application/octet-stream';
+}
+function downloadBlob(url,name){
+ const link=document.createElement('a');link.href=url;link.download=name;
+ document.body.append(link);link.click();link.remove();
+}
+function canShareFile(file){
+ try{return typeof navigator.share==='function'&&navigator.canShare?.({files:[file]})===true}catch{return false}
+}
+async function albumPng(blob,name){
+ if(blob.size>32*1024*1024)throw new Error('图片超过 32 MiB，请保存原文件后在其他应用中转换。');
+ const url=URL.createObjectURL(blob),image=document.createElement('img');
+ try{
+  image.src=url;await image.decode();
+  if(!image.naturalWidth||!image.naturalHeight||image.naturalWidth*image.naturalHeight>16000000)throw new Error('图片尺寸过大或无法读取，请保存原文件。');
+  const canvas=document.createElement('canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;
+  const context=canvas.getContext('2d');if(!context)throw new Error('当前浏览器无法转换图片，请保存原文件。');
+  context.drawImage(image,0,0);
+  const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  canvas.width=canvas.height=0;
+  if(!png)throw new Error('图片转换失败，请保存原文件。');
+  return new File([png],name.replace(/\.[^.]+$/,'')+'.png',{type:'image/png'});
+ }finally{image.src='';URL.revokeObjectURL(url)}
+}
+let closeSave=null;
+function offerSave(blob,name){
+ closeSave?.();
+ const url=URL.createObjectURL(blob),file=new File([blob],name,{type:blob.type});
+ const dialog=make('dialog','save-dialog'),title=make('h2','','选择保存或转发'),hint=make('p');
+ title.id='saveTitle';dialog.setAttribute('aria-labelledby',title.id);
+ const media=/^(image|video)\//.test(blob.type);
+ hint.textContent='保存到文件和转发保留原格式。存入相册需要系统确认；网页不能指定系统菜单的目标。';
+ dialog.append(title,make('b','save-name',name),hint);
+ const status=make('p');status.setAttribute('role','status');
+ const buttons=[];let disposed=false,working=false,preview,converted,convertedUrl;
+ const lock=value=>{working=value;for(const button of buttons)button.disabled=value};
+ const button=(cls,label,click)=>{const b=make('button',cls,label);b.onclick=()=>{if(!working&&!disposed)return click(b)};buttons.push(b);dialog.append(b);return b};
+ const showPreview=message=>{if(preview)preview.hidden=false;status.textContent=message};
+ const shareFile=async(target,purpose)=>{
+  lock(true);status.textContent='正在打开系统菜单…';
+  try{await navigator.share({files:[target]});status.textContent=purpose==='album'?'请在系统菜单中选择“存储图像／视频”。返回此页不代表已存入相册。':'已交给系统，请在所选应用中确认；返回此页不代表转发成功。'}
+  catch(e){status.textContent=e.name==='AbortError'?'已取消，可重新选择保存或转发。':'无法打开系统菜单，请使用预览长按保存，或保存到文件。'}
+  finally{lock(false)}
+ };
+ if(media)button('primary','保存到相册',()=>{
+  if(canShareFile(file))return shareFile(file,'album');
+  showPreview('当前浏览器不能分享此文件。图片可尝试长按预览，选择“存储到照片”；视频可查看播放菜单，或保存到文件。');
+ });
+ button(media?'soft':'primary','保存到文件',()=>{
+  downloadBlob(url,name);status.textContent='已请求下载原文件。iPhone 请在浏览器下载列表中选择存储位置，或到“文件”中查找；安卓请查看下载目录。';
+ });
+ const forward=button('soft','转发到其他应用',()=>shareFile(file,'forward'));
+ if(!canShareFile(file)){forward.disabled=true;buttons.splice(buttons.indexOf(forward),1);hint.textContent+=' 当前浏览器不支持原文件转发。'}
+ if(blob.type==='image/webp'){
+  button('soft','相册不支持 WebP？转为 PNG（静态）',async b=>{
+   if(converted){
+    if(canShareFile(converted))return shareFile(converted,'album');
+    preview.src=convertedUrl;showPreview('请长按 PNG 预览，选择“存储到照片”。也可下载 PNG 后从“文件”中打开保存。');return;
+   }
+   lock(true);b.textContent='正在转换图片…';
+   status.textContent='仅转换当前静态画面，动画和部分元数据不会保留；原始 WebP 不变。';
+   try{
+    const result=await albumPng(blob,name);if(disposed)return;
+    converted=result;convertedUrl=URL.createObjectURL(result);preview.src=convertedUrl;preview.hidden=false;
+    b.textContent='继续保存 PNG 到相册';
+    status.textContent='PNG 已准备好，请再次点击上方按钮打开系统菜单，或长按预览保存。原文件保存和转发仍使用 WebP。';
+    const pngDownload=button('soft','保存 PNG 到文件',()=>{downloadBlob(convertedUrl,converted.name);status.textContent='已请求下载 PNG 副本。'});
+    dialog.insertBefore(pngDownload,status);
+   }catch(e){b.textContent='重试转换 PNG（静态）';status.textContent=e.message||'转换失败，请保存原文件。'}
+   finally{lock(false)}
+  });
+ }
+ if(media){
+  preview=document.createElement(blob.type.startsWith('image/')?'img':'video');
+  preview.src=url;preview.className='save-preview';
+  if(blob.type.startsWith('image/'))preview.alt=name;else{preview.controls=true;preview.playsInline=true;preview.preload='metadata'}
+  preview.hidden=true;
+  button('plain','预览原文件',()=>{preview.src=url;preview.hidden=false;status.textContent='图片可尝试长按存储到照片；不支持的格式请保存到文件。'});
+  dialog.append(preview);
+ }
+ const close=make('button','plain','完成');close.onclick=()=>dialog.close();
+ dialog.append(status,close);document.body.append(dialog);
+ const cleanup=()=>{if(disposed)return;disposed=true;if(preview){if(preview.tagName==='VIDEO')preview.pause();preview.removeAttribute('src')}dialog.remove();URL.revokeObjectURL(url);if(convertedUrl)URL.revokeObjectURL(convertedUrl);if(closeSave===cleanup)closeSave=null};
+ closeSave=cleanup;dialog.onclose=cleanup;dialog.showModal();
+}
+window.addEventListener('pagehide',()=>closeSave?.());
 // Preserve a partially received ciphertext block on reconnect. Only authenticated
 // plaintext is passed to the user's file or to the browser download manager.
 async function download(item){
@@ -637,10 +728,12 @@ async function download(item){
   ensureActive(task);
   if(out){await out.close();toast('已保存文件')}
   else{
-   const link=document.createElement('a');
-   link.href=URL.createObjectURL(new Blob(blobs,{type:'application/octet-stream'}));
-   link.download=item.name;document.body.append(link);link.click();link.remove();
-   setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+   const blob=new Blob(blobs,{type:saveMime(item.name)});
+   if(mobileSave())offerSave(blob,item.name);
+   else{
+    const url=URL.createObjectURL(blob);downloadBlob(url,item.name);
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+   }
   }
  }catch(e){
   task.controller.abort();
