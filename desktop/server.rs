@@ -150,8 +150,23 @@ impl Server {
             session.clear();
         }
     }
+    // Keep a browser from starting another share between the desktop's final
+    // idle check and the update restart. Dropping the guard restores access.
+    pub fn reserve_update(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.config.clone().try_lock_owned().ok()?;
+        let room = self.room.lock().ok()?;
+        (room.session.is_none()
+            && room.pin.is_none()
+            && room.devices.is_empty()
+            && room.pending.is_empty()
+            && room.items.is_empty()
+            && room.parts.is_empty())
+        .then_some(guard)
+    }
+
     pub async fn configure(&self, op: &str, ip: &str) -> Result<()> {
         let _config = self.config.lock().await;
+        ensure!(!self.exit.is_cancelled(), "近传已退出");
         if op == "off" {
             self.room.lock().unwrap().clear();
             return Ok(());

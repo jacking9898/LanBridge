@@ -16,6 +16,8 @@ mod storage;
 mod theme;
 mod trust;
 mod ui;
+mod update;
+mod update_install;
 mod vault;
 fn main() -> anyhow::Result<()> {
     let test = std::env::args().any(|s| s == "--loopback");
@@ -50,7 +52,8 @@ fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     server.shutdown();
-    Ok(())
+    drop(runtime);
+    update_install::finish_restart()
 }
 
 #[cfg(any(windows, test))]

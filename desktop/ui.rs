@@ -1,4 +1,5 @@
 mod transfer;
+mod updates;
 use crate::{
     attachments::{self, Import, Input, Source},
     picker::Picker,
@@ -36,6 +37,7 @@ pub struct App {
     url: String,
     views: Vec<Workspace>,
     selected: usize,
+    updates: updates::Updates,
 }
 struct Workspace {
     targets: Vec<String>,
@@ -156,6 +158,7 @@ impl App {
             url,
             views: vec![Workspace::new(server, target)],
             selected: 0,
+            updates: Default::default(),
         }
     }
     #[cfg(test)]
@@ -1391,7 +1394,11 @@ impl eframe::App for App {
         Rgba::from(BG).to_array()
     }
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.views[0].server.exit.is_cancelled() {
+        if self.updates.installing() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+        } else if self.views[0].server.exit.is_cancelled() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -1500,6 +1507,31 @@ impl App {
         }
     }
     fn show(&mut self, ctx: &Context) {
+        self.updates.poll(ctx, &self.views[0].server);
+        let updating = self.updates.open;
+        if updating {
+            self.updates.dialog(ctx, &self.views);
+            // The composer also handles clipboard shortcuts at window scope.
+            // Consume private input before drawing any workspace text field,
+            // including in the frame that dismisses the authorization dialog.
+            ctx.input_mut(|input| {
+                paste_gesture(
+                    &input.events,
+                    &mut self.views[self.selected].draft.paste_seen,
+                );
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        Event::Text(_)
+                            | Event::Paste(_)
+                            | Event::Ime(_)
+                            | Event::Copy
+                            | Event::Cut
+                            | Event::Key { .. }
+                    )
+                });
+            });
+        }
         let active = &mut self.views[self.selected];
         TopBottomPanel::top("title")
             .exact_height(72.)
@@ -1512,6 +1544,7 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     brand(ui);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.updates.menu(ui);
                         if button(
                             ui,
                             Icon::Globe,
@@ -1618,7 +1651,7 @@ impl App {
                 });
         }
         let view = &mut self.views[self.selected];
-        view.draw(ctx, &tabs);
+        view.draw(ctx, &tabs, updating || self.updates.open);
         if let Some((peer, pin, check)) = view.pending_join.take() {
             self.join_checked(peer, pin, check);
         } else {
@@ -1734,8 +1767,9 @@ impl Workspace {
         }
         None
     }
-    fn draw(&mut self, ctx: &Context, tabs: &[Option<std::net::SocketAddr>]) {
-        let modal = self.address_input.is_some()
+    fn draw(&mut self, ctx: &Context, tabs: &[Option<std::net::SocketAddr>], updating: bool) {
+        let modal = updating
+            || self.address_input.is_some()
             || self.rename.is_some()
             || self.confirm.is_some()
             || self.pairing.is_some()
